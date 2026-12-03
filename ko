@@ -45,6 +45,7 @@ conf_dir="${work_dir}/conf"
 client_dir="${work_dir}/url.txt"
 sub_file="${work_dir}/sub.txt"
 meta_file="${work_dir}/meta.conf"
+geo_cache_file="${work_dir}/geo.cache"
 ports_file="${work_dir}/ports.list"
 watchdog_log="${work_dir}/watchdog.log"
 swap_file="/swapfile_sb"
@@ -314,7 +315,7 @@ EOF
         fi
         yellow "检测到物理内存较小 (${mem_total}MB)，尝试创建 128MB Swap 防崩溃..."
         if [ ! -f "$swap_file" ]; then
-            dd if=/dev/zero of="$swap_file" bs=1M count=128 status=none 2>/dev/null || true
+            dd if=/dev/zero of="$swap_file" bs=1M count=128 2>/dev/null || true
             chmod 600 "$swap_file" 2>/dev/null || true
             mkswap "$swap_file" >/dev/null 2>&1 || true
             if swapon "$swap_file" >/dev/null 2>&1; then
@@ -1414,24 +1415,55 @@ manage_packages() {
 # =========================
 # IPv4 / IPv6 检测与入站模式配置
 # =========================
+is_public_ipv4() {
+    local ip="$1"
+    printf '%s' "$ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
+    local o1 o2 o3 o4
+    IFS='.' read -r o1 o2 o3 o4 <<< "$ip"
+    (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255 )) || return 1
+    (( 10#$o1 == 0 || 10#$o1 == 10 || 10#$o1 == 127 )) && return 1
+    (( 10#$o1 == 169 && 10#$o2 == 254 )) && return 1
+    (( 10#$o1 == 172 && 10#$o2 >= 16 && 10#$o2 <= 31 )) && return 1
+    (( 10#$o1 == 192 && 10#$o2 == 168 )) && return 1
+    (( 10#$o1 == 100 && 10#$o2 >= 64 && 10#$o2 <= 127 )) && return 1
+    (( 10#$o1 >= 224 )) && return 1
+    return 0
+}
+
+is_public_ipv6() {
+    local ip="$1"
+    [[ "$ip" == *":"* ]] || return 1
+    printf '%s' "$ip" | grep -Eq '^[0-9a-fA-F:]+$' || return 1
+    local lower
+    lower=$(printf '%s' "$ip" | tr '[:upper:]' '[:lower:]')
+    case "$lower" in
+        ::|::1|fe80:*|fe9*:*|fea*:*|feb*:*|fc*:*|fd*:*|ff*:*) return 1 ;;
+    esac
+    return 0
+}
+
 detect_ipv4() {
-    local ip
-    ip=$(curl -4 -sm 3 ip.sb || curl -4 -sm 3 api.ipify.org || curl -4 -sm 3 ifconfig.me)
-    if printf '%s' "$ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
-        echo "$ip"
-    else
-        echo ""
-    fi
+    local url ip
+    for url in "https://api.ipify.org" "https://ipv4.icanhazip.com" "https://ip.sb" "https://ifconfig.me"; do
+        ip=$(curl -4 -fsS --connect-timeout 2 --max-time 3 "$url" 2>/dev/null | tr -d ' \t\r\n' || true)
+        if is_public_ipv4 "$ip"; then
+            echo "$ip"
+            return 0
+        fi
+    done
+    echo ""
 }
 
 detect_ipv6() {
-    local v6
-    v6=$(curl -6 -sm 3 ip.sb || curl -6 -sm 3 api64.ipify.org || curl -6 -sm 3 ifconfig.me)
-    if printf '%s' "$v6" | grep -Eq '^[0-9a-fA-F:]+$'; then
-        echo "$v6"
-    else
-        echo ""
-    fi
+    local url v6
+    for url in "https://api64.ipify.org" "https://ipv6.icanhazip.com" "https://ip.sb" "https://ifconfig.me"; do
+        v6=$(curl -6 -fsS --connect-timeout 2 --max-time 3 "$url" 2>/dev/null | tr -d ' \t\r\n' || true)
+        if is_public_ipv6 "$v6"; then
+            echo "$v6"
+            return 0
+        fi
+    done
+    echo ""
 }
 
 format_region_label() {
@@ -1465,21 +1497,184 @@ format_region_label() {
     esac
 }
 
+extract_iso2_code() {
+    local val
+    val=$(printf '%s' "$1" | tr -d ' \t\r\n' | tr '[:lower:]' '[:upper:]')
+    if printf '%s' "$val" | grep -Eq '^[A-Z]{2}$'; then
+        echo "$val"
+    fi
+}
+
+resolve_host_to_ip() {
+    local host="$1"
+    local ip=""
+    if command_exists getent; then
+        ip=$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1; exit}')
+        if [ -n "$ip" ] && is_public_ipv4 "$ip"; then
+            echo "$ip"; return 0
+        fi
+        ip=$(getent ahostsv6 "$host" 2>/dev/null | awk '{print $1; exit}')
+        if [ -n "$ip" ] && is_public_ipv6 "$ip"; then
+            echo "$ip"; return 0
+        fi
+    fi
+    if command_exists nslookup; then
+        ip=$(nslookup "$host" 2>/dev/null | awk 'NR>2 && /^Address/ {for(i=2;i<=NF;i++) print $i}' | while IFS= read -r cand; do
+            cand="${cand%%#*}"
+            if is_public_ipv4 "$cand" || is_public_ipv6 "$cand"; then
+                echo "$cand"; break
+            fi
+        done)
+        [ -n "$ip" ] && { echo "$ip"; return 0; }
+    fi
+    return 1
+}
+
+read_geo_cache() {
+    local ip="$1"
+    [ -f "$geo_cache_file" ] || return 1
+    awk -F= -v ip="$ip" '$1 == ip {print $2; exit}' "$geo_cache_file" 2>/dev/null
+}
+
+write_geo_cache() {
+    local ip="$1"
+    local cc="$2"
+    [ -z "$ip" ] || [ -z "$cc" ] && return 1
+    mkdir -p "$work_dir"
+    local tmp_cache="${geo_cache_file}.tmp.$$"
+    if [ -f "$geo_cache_file" ]; then
+        awk -F= -v ip="$ip" '$1 != ip' "$geo_cache_file" > "$tmp_cache" 2>/dev/null || true
+    else
+        : > "$tmp_cache"
+    fi
+    printf '%s=%s\n' "$ip" "$cc" >> "$tmp_cache"
+    mv -f "$tmp_cache" "$geo_cache_file"
+}
+
+clear_geo_cache() {
+    rm -f "$geo_cache_file" 2>/dev/null || true
+    save_meta "ISP_NAME" ""
+}
+
+# 指定目标 IP 的多源 GeoIP 多数投票 (解决单一 MaxMind 库误判广播 IP 或双栈串走 IPv6)
+query_ip_country_code() {
+    local ip="$1"
+    local c1="" c2="" c3="" c4="" raw=""
+
+    # 1. ipinfo.io (基于物理延迟探测定位，对广播 IP 最准)
+    raw=$(curl -fsS --connect-timeout 2 --max-time 3 "https://ipinfo.io/${ip}/country" 2>/dev/null || true)
+    c1=$(extract_iso2_code "$raw")
+
+    # 2. ip-api.com (对亚太落地 IP 更新较快)
+    raw=$(curl -fsS --connect-timeout 2 --max-time 3 "http://ip-api.com/line/${ip}?fields=countryCode" 2>/dev/null || true)
+    c2=$(extract_iso2_code "$raw")
+
+    # 前两个高可信源一致直接采信，减少等待耗时
+    if [ -n "$c1" ] && [ "$c1" = "$c2" ]; then
+        echo "$c1"
+        return 0
+    fi
+
+    # 3. ipwho.is
+    raw=$(curl -fsS --connect-timeout 2 --max-time 3 "https://ipwho.is/${ip}" 2>/dev/null || true)
+    if [ -n "$raw" ]; then
+        if command_exists jq; then
+            c3=$(extract_iso2_code "$(printf '%s' "$raw" | jq -r 'select(.success == true) | .country_code // empty' 2>/dev/null)")
+        elif printf '%s' "$raw" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then
+            c3=$(extract_iso2_code "$(printf '%s' "$raw" | sed -n 's/.*"country_code"[[:space:]]*:[[:space:]]*"\([A-Za-z]\{2\}\)".*/\1/p' | head -n1)")
+        fi
+    fi
+
+    # 4. api.ip.sb (指定目标 IP 兜底，避免串走 IPv6)
+    raw=$(curl -fsS --connect-timeout 2 --max-time 3 -H "User-Agent: Mozilla/5.0" "https://api.ip.sb/geoip/${ip}" 2>/dev/null || true)
+    if [ -n "$raw" ]; then
+        if command_exists jq; then
+            c4=$(extract_iso2_code "$(printf '%s' "$raw" | jq -r '.country_code // empty' 2>/dev/null)")
+        else
+            c4=$(extract_iso2_code "$(printf '%s' "$raw" | sed -n 's/.*"country_code"[[:space:]]*:[[:space:]]*"\([A-Za-z]\{2\}\)".*/\1/p' | head -n1)")
+        fi
+    fi
+
+    local codes=()
+    [ -n "$c1" ] && codes+=("$c1")
+    [ -n "$c2" ] && codes+=("$c2")
+    [ -n "$c3" ] && codes+=("$c3")
+    [ -n "$c4" ] && codes+=("$c4")
+    [ "${#codes[@]}" -eq 0 ] && return 1
+
+    # 多数投票；平票按 c1(ipinfo) > c2(ip-api) > c3(ipwho.is) > c4(ip.sb) 决胜
+    local best_code="" best_count=0 code cnt item
+    for code in "${codes[@]}"; do
+        cnt=0
+        for item in "${codes[@]}"; do
+            [ "$item" = "$code" ] && cnt=$((cnt + 1))
+        done
+        if [ "$cnt" -gt "$best_count" ]; then
+            best_count="$cnt"
+            best_code="$code"
+        fi
+    done
+
+    echo "$best_code"
+    return 0
+}
+
+get_region_for_addr() {
+    load_meta
+    if [ -n "${MANUAL_REGION:-}" ]; then
+        format_region_label "$MANUAL_REGION"
+        return 0
+    fi
+
+    local raw_addr="$1"
+    local clean_target target_ip=""
+    clean_target=$(printf '%s' "$raw_addr" | tr -d '[] \t\r\n')
+
+    if is_public_ipv4 "$clean_target" || is_public_ipv6 "$clean_target"; then
+        target_ip="$clean_target"
+    elif [ -n "$clean_target" ] && [ "$clean_target" != "127.0.0.1" ] && [ "$clean_target" != "::1" ]; then
+        target_ip=$(resolve_host_to_ip "$clean_target" 2>/dev/null || true)
+    fi
+
+    if [ -z "$target_ip" ]; then
+        target_ip=$(detect_ipv4)
+        [ -z "$target_ip" ] && target_ip=$(detect_ipv6)
+    fi
+
+    if [ -n "$target_ip" ]; then
+        local cached_cc
+        cached_cc=$(extract_iso2_code "$(read_geo_cache "$target_ip" 2>/dev/null || true)")
+        if [ -n "$cached_cc" ]; then
+            format_region_label "$cached_cc"
+            return 0
+        fi
+
+        local queried_cc
+        queried_cc=$(query_ip_country_code "$target_ip" 2>/dev/null || true)
+        if [ -n "$queried_cc" ]; then
+            write_geo_cache "$target_ip" "$queried_cc"
+            save_meta "ISP_NAME" "$queried_cc"
+            format_region_label "$queried_cc"
+            return 0
+        fi
+    fi
+
+    # 所有接口失败时仅临时兜底，绝不写入缓存污染后续识别
+    local fallback
+    fallback=$(hostname 2>/dev/null | sed 's/[^a-zA-Z0-9_-]//g' || echo "Node")
+    format_region_label "${fallback:-Node}"
+}
+
 get_isp_name() {
     load_meta
-    if [ -n "$ISP_NAME" ]; then
-        format_region_label "$ISP_NAME"
-        return
-    fi
-    local cc
-    cc=$(curl -sm 3 -H "User-Agent: Mozilla/5.0" "https://api.ip.sb/geoip" | tr -d '\n' | \
-        awk -F\" '{for(x=1;x<=NF;x++){if($x=="country_code"){print $(x+2); exit}}}' | \
-        sed 's/[^a-zA-Z0-9_-]//g')
-    if [ -z "$cc" ]; then
-        cc=$(hostname 2>/dev/null | sed 's/[^a-zA-Z0-9_-]//g' || echo "Node")
-    fi
-    save_meta "ISP_NAME" "$cc"
-    format_region_label "$cc"
+    local probe_addr=""
+    case "${STACK_MODE:-}" in
+        v4)     probe_addr="${NODE_IPV4:-}" ;;
+        v6)     probe_addr="${NODE_IPV6:-}" ;;
+        custom) probe_addr="${CUSTOM_NODE_IP:-}" ;;
+        *)      probe_addr="${NODE_IPV4:-${NODE_IPV6:-}}" ;;
+    esac
+    get_region_for_addr "$probe_addr"
 }
 
 format_proto_short_name() {
@@ -1608,6 +1803,8 @@ configure_inbound_stack_and_ip() {
             "${conf_dir}/dns.json" > "${conf_dir}/dns.json.tmp" && \
             mv "${conf_dir}/dns.json.tmp" "${conf_dir}/dns.json"
     fi
+
+    clear_geo_cache
 }
 
 # =========================
@@ -2398,8 +2595,6 @@ rebuild_urls() {
 
     sync_latest_argo_domain || true
     load_meta
-    local region
-    region=$(get_isp_name)
     local cfip="${CFIP_SAVED:-${CFIP}}"
     local cfport="${CFPORT_SAVED:-${CFPORT}}"
 
@@ -2437,6 +2632,12 @@ rebuild_urls() {
     esac
 
     local default_stack="${stack_list[0]:-V4}"
+    local region_list=()
+    local idx
+    for idx in "${!addr_list[@]}"; do
+        region_list+=("$(get_region_for_addr "${addr_list[$idx]}")")
+    done
+    local default_region="${region_list[0]:-$(get_isp_name)}"
     > "$client_dir"
 
     if proto_exists "vless-reality"; then
@@ -2445,7 +2646,7 @@ rebuild_urls() {
         v_uuid=$(jq -r '.inbounds[] | select(.tag == "vless-reality") | .users[0].uuid' "$inbounds_file")
         v_sni=$(jq -r '.inbounds[] | select(.tag == "vless-reality") | .tls.server_name' "$inbounds_file")
         for idx in "${!addr_list[@]}"; do
-            remark=$(build_node_remark "$region" "${stack_list[$idx]}" "vless-reality")
+            remark=$(build_node_remark "${region_list[$idx]}" "${stack_list[$idx]}" "vless-reality")
             echo "vless://${v_uuid}@${addr_list[$idx]}:${v_port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${v_sni}&fp=firefox&pbk=${PUBLIC_KEY}&type=tcp&headerType=none#${remark}" >> "$client_dir"
         done
     fi
@@ -2462,7 +2663,7 @@ rebuild_urls() {
         [ -z "$argodomain" ] && argodomain="argo-pending.trycloudflare.com"
         save_meta "ARGO_DOMAIN" "$argodomain"
 
-        remark=$(build_node_remark "$region" "$default_stack" "vmess-ws")
+        remark=$(build_node_remark "$default_region" "$default_stack" "vmess-ws")
         local vmess_json
         vmess_json=$(jq -cn \
             --arg ps "$remark" \
@@ -2482,7 +2683,7 @@ rebuild_urls() {
             mport_str="&mport=${h_port},${HY2_MPORT_MIN}-${HY2_MPORT_MAX}"
         fi
         for idx in "${!addr_list[@]}"; do
-            remark=$(build_node_remark "$region" "${stack_list[$idx]}" "hysteria2")
+            remark=$(build_node_remark "${region_list[$idx]}" "${stack_list[$idx]}" "hysteria2")
             echo "hysteria2://${h_pass}@${addr_list[$idx]}:${h_port}/?sni=www.bing.com&insecure=1&pinSHA256=${FINGERPRINT}&alpn=h3${mport_str}#${remark}" >> "$client_dir"
         done
     fi
@@ -2493,7 +2694,7 @@ rebuild_urls() {
         t_uuid=$(jq -r '.inbounds[] | select(.tag == "tuic") | .users[0].uuid' "$inbounds_file")
         t_pass=$(jq -r '.inbounds[] | select(.tag == "tuic") | .users[0].password' "$inbounds_file")
         for idx in "${!addr_list[@]}"; do
-            remark=$(build_node_remark "$region" "${stack_list[$idx]}" "tuic")
+            remark=$(build_node_remark "${region_list[$idx]}" "${stack_list[$idx]}" "tuic")
             echo "tuic://${t_uuid}:${t_pass}@${addr_list[$idx]}:${t_port}?sni=www.bing.com&congestion_control=bbr&udp_relay_mode=native&alpn=h3&allow_insecure=1#${remark}" >> "$client_dir"
         done
     fi
@@ -2508,7 +2709,7 @@ rebuild_urls() {
         a_cert=$(jq -r '.inbounds[] | select(.tag == "anytls") | .tls.certificate_path // empty' "$inbounds_file")
 
         for idx in "${!addr_list[@]}"; do
-            remark=$(build_node_remark "$region" "${stack_list[$idx]}" "anytls")
+            remark=$(build_node_remark "${region_list[$idx]}" "${stack_list[$idx]}" "anytls")
             if [ "$a_is_reality" == "true" ]; then
                 echo "anytls://${a_pass}@${addr_list[$idx]}:${a_port}/?security=reality&sni=${a_sni:-${REALITY_SNI:-www.iij.ad.jp}}&fp=firefox&pbk=${PUBLIC_KEY}${a_sid:+&sid=${a_sid}}#${remark}" >> "$client_dir"
             elif [ -n "$a_cert" ] && [ "$a_cert" != "${work_dir}/cert.pem" ] && [ -n "$a_sni" ]; then
@@ -2526,7 +2727,7 @@ rebuild_urls() {
         s_pass=$(jq -r '.inbounds[] | select(.tag == "socks5-in") | .users[0].password' "$inbounds_file")
         s_auth=$(printf '%s:%s' "$s_user" "$s_pass" | b64_encode)
         for idx in "${!addr_list[@]}"; do
-            remark=$(build_node_remark "$region" "${stack_list[$idx]}" "socks5-in")
+            remark=$(build_node_remark "${region_list[$idx]}" "${stack_list[$idx]}" "socks5-in")
             echo "socks://${s_auth}@${addr_list[$idx]}:${s_port}#${remark}" >> "$client_dir"
         done
     fi
@@ -2538,7 +2739,7 @@ rebuild_urls() {
         ss_key=$(jq -r '.inbounds[] | select(.tag == "shadowsocks-2022") | .password' "$inbounds_file")
         ss_auth=$(printf '%s:%s' "$ss_method" "$ss_key" | b64_encode)
         for idx in "${!addr_list[@]}"; do
-            remark=$(build_node_remark "$region" "${stack_list[$idx]}" "shadowsocks-2022")
+            remark=$(build_node_remark "${region_list[$idx]}" "${stack_list[$idx]}" "shadowsocks-2022")
             echo "ss://${ss_auth}@${addr_list[$idx]}:${ss_port}#${remark}" >> "$client_dir"
         done
     fi
@@ -2551,7 +2752,15 @@ rebuild_urls() {
 }
 
 check_nodes() {
+    load_meta
+    local need_rebuild=0
     if proto_exists "vmess-ws" && sync_latest_argo_domain; then
+        need_rebuild=1
+    fi
+    if [ -f "${conf_dir}/inbounds.json" ] && [ ! -f "$geo_cache_file" ] && [ -z "${MANUAL_REGION:-}" ]; then
+        need_rebuild=1
+    fi
+    if [ "$need_rebuild" -eq 1 ]; then
         rebuild_urls >/dev/null 2>&1 || true
     fi
     if [ ! -f "${sub_file}" ] || [ ! -s "${sub_file}" ]; then
@@ -2626,6 +2835,8 @@ install_singbox() {
     save_meta "ARGO_DOMAIN" ""
     save_meta "ARGO_TOKEN" ""
     save_meta "ARGO_STOPPED" "0"
+    save_meta "MANUAL_REGION" ""
+    clear_geo_cache
     reset_hy2_mport_meta
 
     local dns_strategy="prefer_ipv4"
@@ -3154,6 +3365,8 @@ change_config() {
     skyblue "------------"
     green "7. 升级 / 切换 AnyTLS 伪装模式 (Reality / 真实证书，消除自签告警)"
     skyblue "------------"
+    green "8. 刷新 / 手动纠正节点地区名称 (解决广播 IP 误判重名)"
+    skyblue "------------"
     purple "0. 返回主菜单"
     skyblue "------------"
     reading "请输入选择: " choice
@@ -3243,8 +3456,8 @@ change_config() {
             esac
             save_meta "REALITY_SNI" "$new_sni"
             jq --arg sni "$new_sni" \
-               '(.inbounds[] | select(.tls.reality?.enabled == true) | .tls.server_name) = $sni |
-                (.inbounds[] | select(.tls.reality?.enabled == true) | .tls.reality.handshake.server) = $sni' \
+               '(.inbounds[] | select(.tls?.reality?.enabled == true) | .tls.server_name) = $sni |
+                (.inbounds[] | select(.tls?.reality?.enabled == true) | .tls.reality.handshake.server) = $sni' \
                "$inbounds_file" > "${inbounds_file}.tmp" && mv "${inbounds_file}.tmp" "$inbounds_file"
             restart_singbox
             rebuild_urls
@@ -3305,6 +3518,33 @@ change_config() {
             check_nodes
             ;;
         7)  upgrade_anytls_tls ;;
+        8)
+            echo ""
+            green "  1. 清除地区缓存并自动多源重新识别"
+            green "  2. 手动指定地区代码 (例如 JP / HK / SG / US，保持原命名格式)"
+            reading "请选择 (1-2，直接回车选 1): " r_opt
+            case "${r_opt:-1}" in
+                2)
+                    reading "请输入 2 位国家/地区代码 (如 JP): " input_cc
+                    input_cc=$(extract_iso2_code "$input_cc")
+                    if [ -z "$input_cc" ]; then
+                        red "格式无效，请输入 2 位英文字母代码 (例如 JP)！"
+                    else
+                        save_meta "MANUAL_REGION" "$input_cc"
+                        rebuild_urls
+                        green "已将节点地区锁定为: $(format_region_label "$input_cc")"
+                        check_nodes
+                    fi
+                    ;;
+                *)
+                    save_meta "MANUAL_REGION" ""
+                    clear_geo_cache
+                    rebuild_urls
+                    green "已重新识别地区并刷新节点订阅！"
+                    check_nodes
+                    ;;
+            esac
+            ;;
         0)  need_pause=false; return ;;
     esac
 }
