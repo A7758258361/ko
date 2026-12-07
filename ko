@@ -17,7 +17,7 @@ if [ "$0" != "/etc/sing-box/sb.sh" ] && [ "$0" != "/usr/bin/sb" ] && [ "$0" != "
 #!/usr/bin/env bash
 
 # =========================
-# sing-box 64M极简低内存多协议脚本 (AnyTLS-Reality抗探测 + 双层守护全记录 + DoH防劫持 + 自检测速 + Komari一键一体/分离探针版)
+# sing-box 64M极简低内存多协议脚本 (AnyTLS-Reality抗探测 + 双层守护全记录 + DoH防劫持 + 自检测速版)
 # 支持协议: vless-reality | vmess-ws(argo) | hysteria2 | tuic5 | anytls(reality/cert) | socks5 | ss2022
 # =========================
 
@@ -36,7 +36,7 @@ green() { echo -e "\e[1;32m$1\e[0m"; }
 yellow() { echo -e "\e[1;33m$1\e[0m"; }
 purple() { echo -e "\e[1;35m$1\e[0m"; }
 skyblue() { echo -e "\e[1;36m$1\e[0m"; }
-reading() { read -r -p "$(red "$1")" "$2"; }
+reading() { read -p "$(red "$1")" "$2"; }
 
 # 定义路径常量
 server_name="sing-box"
@@ -51,47 +51,6 @@ watchdog_log="${work_dir}/watchdog.log"
 swap_file="/swapfile_sb"
 bbr_conf="/etc/sysctl.d/99-sb-bbr.conf"
 lowmem_conf="/etc/sysctl.d/99-sb-lowmem.conf"
-
-# Komari 探针独立路径与默认配置 (主控面板 + 被控端完全与 /etc/sing-box 解耦，默认关闭，不限制探针运行内存)
-probe_dir="/opt/komari"
-probe_server_bin="${probe_dir}/komari"
-probe_server_data="${probe_dir}/data"
-probe_server_conf="${probe_dir}/server.conf"
-probe_server_runner="${probe_dir}/run-server.sh"
-probe_server_svc="komari"
-probe_server_log="/var/log/komari-server.log"
-
-probe_bin="${probe_dir}/komari-agent"
-probe_conf="${probe_dir}/agent.conf"
-probe_runner="${probe_dir}/run-agent.sh"
-probe_svc="komari-agent"
-probe_log="/var/log/komari-agent.log"
-
-# 记录外部显式传入的环境变量 (优先级: 环境变量 > /opt/komari/*.conf > 默认值)
-ENV_PROBE_SERVER_PORT="${PROBE_SERVER_PORT-}"
-ENV_PROBE_SERVER_LISTEN="${PROBE_SERVER_LISTEN-}"
-ENV_PROBE_ADMIN_USER="${PROBE_ADMIN_USER-}"
-ENV_PROBE_ADMIN_PASS="${PROBE_ADMIN_PASS-}"
-ENV_PROBE_NODE_NAME="${PROBE_NODE_NAME-}"
-ENV_PROBE_ENDPOINT="${PROBE_ENDPOINT-}"
-ENV_PROBE_TOKEN="${PROBE_TOKEN-}"
-ENV_PROBE_AUTO_DISCOVERY_KEY="${PROBE_AUTO_DISCOVERY_KEY-}"
-ENV_PROBE_DISABLE_WEB_SSH="${PROBE_DISABLE_WEB_SSH-}"
-ENV_PROBE_DISABLE_AUTO_UPDATE="${PROBE_DISABLE_AUTO_UPDATE-}"
-ENV_PROBE_IGNORE_UNSAFE_CERT="${PROBE_IGNORE_UNSAFE_CERT-}"
-
-export ENABLE_PROBE="${ENABLE_PROBE:-false}"
-export PROBE_SERVER_PORT="${PROBE_SERVER_PORT:-25774}"
-export PROBE_SERVER_LISTEN="${PROBE_SERVER_LISTEN:-}"
-export PROBE_ADMIN_USER="${PROBE_ADMIN_USER:-admin}"
-export PROBE_ADMIN_PASS="${PROBE_ADMIN_PASS:-}"
-export PROBE_NODE_NAME="${PROBE_NODE_NAME:-}"
-export PROBE_ENDPOINT="${PROBE_ENDPOINT:-}"
-export PROBE_TOKEN="${PROBE_TOKEN:-}"
-export PROBE_AUTO_DISCOVERY_KEY="${PROBE_AUTO_DISCOVERY_KEY:-}"
-export PROBE_DISABLE_WEB_SSH="${PROBE_DISABLE_WEB_SSH:-true}"
-export PROBE_DISABLE_AUTO_UPDATE="${PROBE_DISABLE_AUTO_UPDATE:-true}"
-export PROBE_IGNORE_UNSAFE_CERT="${PROBE_IGNORE_UNSAFE_CERT:-false}"
 
 export CFIP=${CFIP:-'cdns.doon.eu.org'}
 export CFPORT=${CFPORT:-'443'}
@@ -468,11 +427,9 @@ log_watchdog_event() {
 
 get_pid_state_file() {
     case "$1" in
-        sing-box)     echo "${work_dir}/.sb_last_pid" ;;
-        argo)         echo "${work_dir}/.argo_last_pid" ;;
-        komari)       echo "${probe_dir}/.server_last_pid" ;;
-        komari-agent) echo "${probe_dir}/.agent_last_pid" ;;
-        *)            echo "" ;;
+        sing-box) echo "${work_dir}/.sb_last_pid" ;;
+        argo)     echo "${work_dir}/.argo_last_pid" ;;
+        *)        echo "" ;;
     esac
 }
 
@@ -529,14 +486,14 @@ record_service_pid() {
     state_file=$(get_pid_state_file "$service_name")
     [ -z "$svc_bin" ] || [ -z "$state_file" ] && return 0
 
-    mkdir -p "$(dirname "$state_file")"
+    mkdir -p "$work_dir"
     while [ "$_w" -lt 15 ]; do
         pid=$(get_live_pid "$svc_bin" "$service_name")
         if [ -n "$pid" ]; then
             echo "$pid" > "$state_file"
             return 0
         fi
-        sleep 0.1 2>/dev/null || sleep 1
+        sleep 0.1
         _w=$((_w + 1))
     done
     return 1
@@ -550,13 +507,13 @@ clear_service_pid() {
 
 init_pid_baselines() {
     local svc state_file svc_bin cur_pid
-    for svc in sing-box argo komari komari-agent; do
+    for svc in sing-box argo; do
         state_file=$(get_pid_state_file "$svc")
         svc_bin=$(get_service_file "$svc")
         if [ -n "$state_file" ] && [ ! -f "$state_file" ] && [ -x "$svc_bin" ]; then
             cur_pid=$(get_live_pid "$svc_bin" "$svc")
             if [ -n "$cur_pid" ]; then
-                mkdir -p "$(dirname "$state_file")"
+                mkdir -p "$work_dir"
                 echo "$cur_pid" > "$state_file"
             fi
         fi
@@ -590,7 +547,7 @@ check_layer1_respawn() {
             return 0
         fi
     else
-        mkdir -p "$(dirname "$state_file")"
+        mkdir -p "$work_dir"
         echo "$cur_pid" > "$state_file"
     fi
     return 1
@@ -638,36 +595,8 @@ run_watchdog() {
         fi
     fi
 
-    PROBE_SERVER_STOPPED="0"
-    probe_server_load_conf
-    if [ "${PROBE_SERVER_STOPPED:-0}" != "1" ] && [ -x "${probe_server_bin}" ] && is_service_registered "${probe_server_svc}"; then
-        if ! is_process_alive "${probe_server_bin}" "${probe_server_svc}"; then
-            manage_service "${probe_server_svc}" "restart" >/dev/null 2>&1 || true
-            local new_srv_pid
-            new_srv_pid=$(get_live_pid "${probe_server_bin}" "${probe_server_svc}")
-            log_watchdog_event "[第二层定时巡检] 检测到 Komari 主控面板进程异常退出，已自动拉起重启${new_srv_pid:+ (新PID: ${new_srv_pid})}。"
-        else
-            check_layer1_respawn "${probe_server_svc}" >/dev/null 2>&1 || true
-        fi
-    fi
-
-    PROBE_STOPPED="0"
-    probe_load_conf
-    if [ "${PROBE_STOPPED:-0}" != "1" ] && [ -x "${probe_bin}" ] && is_service_registered "${probe_svc}"; then
-        if ! is_process_alive "${probe_bin}" "${probe_svc}"; then
-            manage_service "${probe_svc}" "restart" >/dev/null 2>&1 || true
-            local new_probe_pid
-            new_probe_pid=$(get_live_pid "${probe_bin}" "${probe_svc}")
-            log_watchdog_event "[第二层定时巡检] 检测到 Komari 被控探针进程异常退出，已自动拉起重启${new_probe_pid:+ (新PID: ${new_probe_pid})}。"
-        else
-            check_layer1_respawn "${probe_svc}" >/dev/null 2>&1 || true
-        fi
-    fi
-
     truncate_log_inplace "${work_dir}/sb.log" 262144 100
     truncate_log_inplace "${work_dir}/argo.log" 262144 80
-    truncate_log_inplace "${probe_server_log}" 262144 100
-    truncate_log_inplace "${probe_log}" 262144 100
 }
 
 # 无损刷新并应用守护与 64M 内存防崩溃配置 (不改端口/UUID)
@@ -712,8 +641,6 @@ manage_watchdog_menu() {
         3)
             check_layer1_respawn "sing-box" >/dev/null 2>&1 || true
             proto_exists "vmess-ws" && check_layer1_respawn "argo" >/dev/null 2>&1 || true
-            [ -x "${probe_server_bin}" ] && check_layer1_respawn "${probe_server_svc}" >/dev/null 2>&1 || true
-            [ -x "${probe_bin}" ] && check_layer1_respawn "${probe_svc}" >/dev/null 2>&1 || true
             if [ -s "$watchdog_log" ]; then
                 green "=== 最近自动重启记录 ==="
                 cat "$watchdog_log"
@@ -735,11 +662,9 @@ manage_watchdog_menu() {
 # =========================
 get_service_file() {
     case "$1" in
-        sing-box)     echo "${work_dir}/${server_name}" ;;
-        argo)         echo "${work_dir}/argo" ;;
-        komari)       echo "${probe_server_bin}" ;;
-        komari-agent) echo "${probe_bin}" ;;
-        *)            echo "" ;;
+        sing-box) echo "${work_dir}/${server_name}" ;;
+        argo)     echo "${work_dir}/argo" ;;
+        *)        echo "" ;;
     esac
 }
 
@@ -781,41 +706,24 @@ check_service() {
     return $ret
 }
 
-check_singbox()      { check_service "sing-box" "${work_dir}/${server_name}"; }
-check_argo()         { check_service "argo" "${work_dir}/argo"; }
-check_probe_server() { check_service "${probe_server_svc}" "${probe_server_bin}"; }
-check_probe()        { check_service "${probe_svc}" "${probe_bin}"; }
+check_singbox() { check_service "sing-box" "${work_dir}/${server_name}"; }
+check_argo()    { check_service "argo" "${work_dir}/argo"; }
 
-# 精确按进程名终止残留进程 (绝不使用 pkill -f 子串匹配，防止停止 komari 时误杀 komari-agent)
 kill_service_residual() {
     local service_name="$1"
-    local svc_bin pid _w
+    local svc_bin
     svc_bin=$(get_service_file "$service_name")
     [ -z "$svc_bin" ] && return 0
 
     if is_process_alive "$svc_bin" "$service_name"; then
-        if command_exists pkill; then
-            pkill -x "$service_name" >/dev/null 2>&1 || true
-        fi
-        while pid=$(get_live_pid "$svc_bin" "$service_name"); do
-            kill "$pid" >/dev/null 2>&1 || true
-            break
-        done
-        _w=0
+        pkill -x "$service_name" >/dev/null 2>&1 || pkill -f "$svc_bin" >/dev/null 2>&1 || true
+        local _w=0
         while [ "$_w" -lt 10 ] && is_process_alive "$svc_bin" "$service_name"; do
-            sleep 0.1 2>/dev/null || sleep 1
+            sleep 0.1
             _w=$((_w + 1))
         done
         if is_process_alive "$svc_bin" "$service_name"; then
-            if command_exists pkill; then
-                pkill -9 -x "$service_name" >/dev/null 2>&1 || true
-            fi
-            _w=0
-            while [ "$_w" -lt 5 ] && pid=$(get_live_pid "$svc_bin" "$service_name"); do
-                kill -9 "$pid" >/dev/null 2>&1 || true
-                sleep 0.1 2>/dev/null || sleep 1
-                _w=$((_w + 1))
-            done
+            pkill -9 -x "$service_name" >/dev/null 2>&1 || pkill -9 -f "$svc_bin" >/dev/null 2>&1 || true
         fi
     fi
 }
@@ -836,8 +744,6 @@ manage_service() {
 
     if [ "$action" == "start" ] || [ "$action" == "restart" ]; then
         truncate_log_inplace "${work_dir}/sb.log" 262144 100
-        [ "$service_name" == "${probe_server_svc}" ] && truncate_log_inplace "${probe_server_log}" 262144 100
-        [ "$service_name" == "${probe_svc}" ] && truncate_log_inplace "${probe_log}" 262144 100
     fi
 
     case "$action" in
@@ -1245,8 +1151,8 @@ manage_dns_menu() {
         3) enable_doh "2001:4860:4860::8888" ;;
         4) enable_doh "2606:4700:4700::1111" ;;
         5)
-            reading "请输入纯 IP 形式的 DoH 上游地址 (回车默认 9.9.9.9): " custom_doh_ip
-            custom_doh_ip="${custom_doh_ip:-9.9.9.9}"
+            reading "请输入纯 IP 形式的 DoH 上游地址 (例如 9.9.9.9): " custom_doh_ip
+            [ -z "$custom_doh_ip" ] && { yellow "未输入地址，已取消操作。"; return; }
             reading "请输入对应的 Host/SNI 域名 (已知公共IP回车自动匹配，未知可留空): " custom_doh_host
             enable_doh "$custom_doh_ip" "$custom_doh_host"
             ;;
@@ -1326,22 +1232,6 @@ test_nodes_health() {
         else
             echo -e " 3. Argo 隧道进程      : ${yellow}未运行${re}"
         fi
-    fi
-
-    local psrv_st psrv_port p_st
-    psrv_st=$(check_service_raw "${probe_server_svc}")
-    if [ "$psrv_st" == "running" ]; then
-        psrv_port=$(probe_server_get_port)
-        echo -e "    Komari 主控面板    : ${green}运行正常${re} (端口: ${skyblue}${psrv_port}/tcp${re})"
-    elif [ "$psrv_st" == "not running" ]; then
-        echo -e "    Komari 主控面板    : ${yellow}已安装但未运行${re}"
-    fi
-
-    p_st=$(check_service_raw "${probe_svc}")
-    if [ "$p_st" == "running" ]; then
-        echo -e "    Komari 被控探针    : ${green}运行正常${re}"
-    elif [ "$p_st" == "not running" ]; then
-        echo -e "    Komari 被控探针    : ${yellow}已安装但未运行${re}"
     fi
 
     local g_out g_code g_ms
@@ -1888,7 +1778,7 @@ configure_inbound_stack_and_ip() {
                 save_meta "NODE_IPV6" "$(echo "${input_v6:-$auto_v6}" | tr -d '[]')"
             else
                 save_meta "STACK_MODE" "custom"
-                reading "未能自动检测到公网IP，请手动输入节点入站 IP 或域名 (回车默认 127.0.0.1): " input_custom
+                reading "未能自动检测到公网IP，请手动输入节点入站 IP 或域名: " input_custom
                 if [[ "$input_custom" == *":"* ]] && [[ "$input_custom" != "["* ]]; then
                     input_custom="[${input_custom}]"
                 fi
@@ -2031,18 +1921,6 @@ restore_firewall_rules() {
         command_exists iptables && (iptables -t nat -C PREROUTING -p udp --dport "${HY2_MPORT_MIN}:${HY2_MPORT_MAX}" -j DNAT --to-destination ":${target_p}" 2>/dev/null || iptables -t nat -A PREROUTING -p udp --dport "${HY2_MPORT_MIN}:${HY2_MPORT_MAX}" -j DNAT --to-destination ":${target_p}" 2>/dev/null || true)
         command_exists ip6tables && (ip6tables -t nat -C PREROUTING -p udp --dport "${HY2_MPORT_MIN}:${HY2_MPORT_MAX}" -j DNAT --to-destination ":${target_p}" 2>/dev/null || ip6tables -t nat -A PREROUTING -p udp --dport "${HY2_MPORT_MIN}:${HY2_MPORT_MAX}" -j DNAT --to-destination ":${target_p}" 2>/dev/null || true)
     fi
-
-    # 独立恢复 Komari 主控面板防火墙规则 (不混入 /etc/sing-box/ports.list)
-    if [ -r "${probe_server_conf}" ] && [ -x "${probe_server_bin}" ]; then
-        local ks_port ks_stopped ks_listen
-        ks_port=$(PROBE_SERVER_PORT=""; . "${probe_server_conf}" 2>/dev/null; printf '%s' "${PROBE_SERVER_PORT:-}")
-        ks_stopped=$(PROBE_SERVER_STOPPED="0"; . "${probe_server_conf}" 2>/dev/null; printf '%s' "${PROBE_SERVER_STOPPED:-0}")
-        ks_listen=$(PROBE_SERVER_LISTEN=""; . "${probe_server_conf}" 2>/dev/null; printf '%s' "${PROBE_SERVER_LISTEN:-0.0.0.0}")
-        if [ "$ks_stopped" != "1" ] && [ "$ks_listen" != "127.0.0.1" ] && [[ "$ks_port" =~ ^[0-9]+$ ]]; then
-            command_exists iptables && (iptables -C INPUT -p tcp --dport "${ks_port}" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport "${ks_port}" -j ACCEPT 2>/dev/null || true)
-            command_exists ip6tables && (ip6tables -C INPUT -p tcp --dport "${ks_port}" -j ACCEPT 2>/dev/null || ip6tables -I INPUT 1 -p tcp --dport "${ks_port}" -j ACCEPT 2>/dev/null || true)
-        fi
-    fi
 }
 
 clean_firewall_rules() {
@@ -2093,31 +1971,26 @@ is_system_port_used() {
     return 1
 }
 
-is_port_owned_by_proc() {
+is_port_owned_by_singbox() {
     local p="$1"
     local trans="${2:-both}"
-    local pname="$3"
 
     if command_exists ss; then
         case "$trans" in
-            tcp|local) ss -tlnp 2>/dev/null | awk -v pat=":${p}$" '$4 ~ pat' | grep -Fq "\"${pname}\"" && return 0 ;;
-            udp)       ss -ulnp 2>/dev/null | awk -v pat=":${p}$" '$4 ~ pat' | grep -Fq "\"${pname}\"" && return 0 ;;
-            *)         ss -tulnp 2>/dev/null | awk -v pat=":${p}$" '$5 ~ pat' | grep -Fq "\"${pname}\"" && return 0 ;;
+            tcp|local) ss -tlnp 2>/dev/null | awk -v pat=":${p}$" '$4 ~ pat' | grep -q "sing-box" && return 0 ;;
+            udp)       ss -ulnp 2>/dev/null | awk -v pat=":${p}$" '$4 ~ pat' | grep -q "sing-box" && return 0 ;;
+            *)         ss -tulnp 2>/dev/null | awk -v pat=":${p}$" '$5 ~ pat' | grep -q "sing-box" && return 0 ;;
         esac
     elif command_exists netstat; then
         case "$trans" in
-            tcp|local) netstat -tlnp 2>/dev/null | awk -v pat=":${p}$" '$4 ~ pat' | grep -Eq "/${pname}([[:space:]]|$)" && return 0 ;;
-            udp)       netstat -ulnp 2>/dev/null | awk -v pat=":${p}$" '$4 ~ pat' | grep -Eq "/${pname}([[:space:]]|$)" && return 0 ;;
-            *)         netstat -tulnp 2>/dev/null | awk -v pat=":${p}$" '$4 ~ pat' | grep -Eq "/${pname}([[:space:]]|$)" && return 0 ;;
+            tcp|local) netstat -tlnp 2>/dev/null | awk -v pat=":${p}$" '$4 ~ pat' | grep -q "sing-box" && return 0 ;;
+            udp)       netstat -ulnp 2>/dev/null | awk -v pat=":${p}$" '$4 ~ pat' | grep -q "sing-box" && return 0 ;;
+            *)         netstat -tulnp 2>/dev/null | awk -v pat=":${p}$" '$4 ~ pat' | grep -q "sing-box" && return 0 ;;
         esac
     elif command_exists lsof; then
-        lsof -i :"$p" 2>/dev/null | awk -v n="$pname" '$1 == n {found=1} END {exit !found}' && return 0
+        lsof -i :"$p" 2>/dev/null | grep -q "sing-box" && return 0
     fi
     return 1
-}
-
-is_port_owned_by_singbox() {
-    is_port_owned_by_proc "$1" "${2:-both}" "sing-box"
 }
 
 prompt_custom_port() {
@@ -3278,13 +3151,7 @@ get_info() {
 # 彻底卸载并恢复初始状态
 # =========================
 perform_full_uninstall() {
-    local remove_probe="${1:-0}"
     yellow "\n正在停止服务并清理系统配置..."
-
-    if [ "$remove_probe" -eq 1 ]; then
-        probe_uninstall >/dev/null 2>&1 || true
-        probe_server_uninstall 1 >/dev/null 2>&1 || true
-    fi
 
     disable_watchdog >/dev/null 2>&1 || true
 
@@ -3326,34 +3193,15 @@ perform_full_uninstall() {
     rm -rf "${work_dir}" >/dev/null 2>&1 || true
     rm -f /usr/bin/sb /usr/local/bin/sb /bin/sb >/dev/null 2>&1 || true
 
-    if [ "$remove_probe" -eq 1 ]; then
-        green "\nsing-box、Argo、Komari 探针(主控+被控)、守护任务、BBR配置、防火墙规则及 sb 快捷指令已彻底卸载！\n"
-    else
-        green "\nsing-box、Argo、守护任务、BBR配置、防火墙规则及 sb 快捷指令已彻底卸载！\n"
-        if [ -f "${probe_bin}" ] || [ -f "${probe_server_bin}" ] || [ -f "${probe_conf}" ] || [ -f "${probe_server_conf}" ] \
-           || is_service_registered "${probe_svc}" || is_service_registered "${probe_server_svc}"; then
-            yellow "提示: Komari 探针组件与配置已独立保留在 ${probe_dir}，未受影响。\n"
-        fi
-    fi
+    green "\nsing-box、Argo、守护任务、BBR配置、防火墙规则及 sb 快捷指令已彻底卸载！\n"
 }
 
 uninstall_singbox() {
     clear
     red "=== 彻底卸载 sing-box 并恢复初始状态 ==="
-    reading "确定要彻底卸载并恢复系统初始状态吗? (y/n，回车默认 n 取消): " choice
+    reading "确定要彻底卸载并恢复系统初始状态吗? (y/n): " choice
     case "${choice}" in
-        y|Y)
-            local remove_probe=0
-            if [ "$(check_service_raw "${probe_svc}")" != "not installed" ] \
-               || [ "$(check_service_raw "${probe_server_svc}")" != "not installed" ] \
-               || [ -f "${probe_bin}" ] || [ -f "${probe_server_bin}" ] \
-               || [ -f "${probe_conf}" ] || [ -f "${probe_server_conf}" ]; then
-                reading "检测到已安装 Komari 探针(主控/被控)，是否一并彻底卸载? (y/n，回车默认 n 保留探针): " rm_probe_yn
-                [[ "$rm_probe_yn" =~ ^[yY]$ ]] && remove_probe=1
-            fi
-            perform_full_uninstall "$remove_probe"
-            exit 0
-            ;;
+        y|Y) perform_full_uninstall; exit 0 ;;
         *)   purple "已取消卸载操作\n" ;;
     esac
 }
@@ -3866,1991 +3714,12 @@ EOF
     esac
 }
 
-# =========================
-# Komari 探针独立管理模块 (一键前后端一体自动配对 + 支持分开安装 | 智能默认推荐 | 无内存限制)
-# =========================
-probe_norm_bool() {
-    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
-        true|1|yes|y|on) echo "true" ;;
-        *)               echo "false" ;;
-    esac
-}
-
-# POSIX 安全单引号转义，兼容 sh/dash/ash/bash，彻底防止特殊字符注入
-probe_sh_quote() {
-    local s="$1"
-    s="${s//$'\n'/}"
-    s="${s//$'\r'/}"
-    printf "'%s'" "$(printf '%s' "$s" | sed "s/'/'\\\\''/g")"
-}
-
-# JSON 字符串安全转义 (兼容无 jq 环境)
-probe_json_escape() {
-    local s="$1"
-    s="${s//\\/\\\\}"
-    s="${s//\"/\\\"}"
-    s="${s//$'\n'/}"
-    s="${s//$'\r'/}"
-    printf '%s' "$s"
-}
-
-probe_mask_secret() {
-    local s="$1"
-    local len="${#s}"
-    if [ "$len" -eq 0 ]; then
-        echo "未设置"
-    elif [ "$len" -le 8 ]; then
-        echo "********"
-    else
-        echo "${s:0:4}****${s: -4}"
-    fi
-}
-
-# 生成 12 位易读强随机密码 (无易混淆字符与特殊符号，方便手机复制输入)
-probe_rand_pass() {
-    local pw=""
-    pw=$(dd if=/dev/urandom bs=128 count=1 2>/dev/null | tr -dc 'A-HJ-NP-Za-km-z2-9' | head -c 12)
-    if [ "${#pw}" -lt 10 ]; then
-        pw=$(openssl rand -hex 6 2>/dev/null || echo "Kmr$(rand_port)Xy")
-    fi
-    echo "$pw"
-}
-
-# 生成推荐的本机节点名称 (优先读取已识别地区或主机名)
-probe_default_node_name() {
-    local h="" reg=""
-    h=$(hostname 2>/dev/null | sed 's/[^a-zA-Z0-9._-]//g' | cut -c1-24)
-    if [ -r "$meta_file" ]; then
-        reg=$(MANUAL_REGION=""; ISP_NAME=""; . "$meta_file" 2>/dev/null; printf '%s' "${MANUAL_REGION:-${ISP_NAME:-}}")
-    fi
-    if [ -n "$reg" ] && [ -n "$h" ]; then
-        echo "${reg}-${h}"
-    elif [ -n "$reg" ]; then
-        echo "${reg}-VPS"
-    elif [ -n "$h" ]; then
-        echo "$h"
-    else
-        echo "VPS-Node"
-    fi
-}
-
-probe_ensure_deps() {
-    local need_curl=0 need_ca=0
-    command_exists curl || need_curl=1
-    [ ! -s /etc/ssl/certs/ca-certificates.crt ] && [ ! -s /etc/pki/tls/certs/ca-bundle.crt ] && need_ca=1
-
-    if [ "$need_curl" -eq 1 ] || [ "$need_ca" -eq 1 ]; then
-        yellow "正在补全探针运行所需的 HTTPS 基础依赖 (curl / ca-certificates)..."
-        if command_exists apk; then
-            apk update >/dev/null 2>&1 || true
-            apk add --no-cache curl ca-certificates >/dev/null 2>&1 || true
-        elif command_exists apt-get; then
-            DEBIAN_FRONTEND=noninteractive apt-get update -y -o Acquire::Languages=none >/dev/null 2>&1 || true
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates >/dev/null 2>&1 || true
-        elif command_exists dnf; then
-            dnf install -y curl ca-certificates >/dev/null 2>&1 || true
-        elif command_exists yum; then
-            yum install -y curl ca-certificates >/dev/null 2>&1 || true
-        fi
-    fi
-}
-
-probe_download_file() {
-    local url="$1"
-    local dest="$2"
-    if command_exists curl; then
-        curl -fsSL --retry 2 --connect-timeout 10 --max-time 90 "$url" -o "$dest"
-    elif command_exists wget; then
-        wget -qT 20 -O "$dest" "$url"
-    else
-        red "错误: 缺少 curl 或 wget，无法下载 Komari 组件。"
-        return 1
-    fi
-}
-
-# 校验是否为合法 Linux ELF 且可在当前架构执行 (兼容 Go flag -h 返回非零退出码)
-probe_validate_binary() {
-    local bin_file="$1"
-    [ -s "$bin_file" ] || return 1
-
-    if command_exists od; then
-        local magic
-        magic=$(head -c 4 "$bin_file" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n\r')
-        [ "$magic" = "7f454c46" ] || return 1
-    fi
-
-    chmod 755 "$bin_file" 2>/dev/null || return 1
-    local help_out rc=0
-    help_out=$("$bin_file" -h 2>&1) || rc=$?
-    # 126: Exec format error / 不可执行; 127: 缺少动态链接器或未找到
-    if [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ]; then
-        return 1
-    fi
-    [ -n "$help_out" ] || return 1
-    return 0
-}
-
-probe_clear_legacy_meta() {
-    [ -f "$meta_file" ] || return 0
-    if grep -Eq '^(PROBE_ENDPOINT|PROBE_TOKEN|PROBE_AUTO_DISCOVERY_KEY|PROBE_DISABLE_WEB_SSH|PROBE_DISABLE_AUTO_UPDATE|PROBE_IGNORE_UNSAFE_CERT|PROBE_STOPPED)=' "$meta_file" 2>/dev/null; then
-        local tmp_meta="${meta_file}.tmp.$$"
-        grep -Ev '^(PROBE_ENDPOINT|PROBE_TOKEN|PROBE_AUTO_DISCOVERY_KEY|PROBE_DISABLE_WEB_SSH|PROBE_DISABLE_AUTO_UPDATE|PROBE_IGNORE_UNSAFE_CERT|PROBE_STOPPED)=' "$meta_file" > "$tmp_meta" 2>/dev/null || true
-        chmod 600 "$tmp_meta" 2>/dev/null || true
-        mv -f "$tmp_meta" "$meta_file"
-    fi
-}
-
-# ---------- Komari 主控面板 (Server / Dashboard) ----------
-probe_server_load_conf() {
-    if [ -r "$probe_server_conf" ]; then
-        # shellcheck disable=SC1090
-        . "$probe_server_conf"
-    fi
-}
-
-probe_server_get_conf_val() {
-    local key="$1"
-    local fallback="${2:-}"
-    if [ -r "$probe_server_conf" ]; then
-        (
-            unset "$key" 2>/dev/null || true
-            . "$probe_server_conf" 2>/dev/null
-            if [ -n "${!key:-}" ]; then
-                printf '%s' "${!key}"
-            else
-                printf '%s' "$fallback"
-            fi
-        )
-    else
-        printf '%s' "$fallback"
-    fi
-}
-
-probe_server_get_port() {
-    local p
-    p=$(probe_server_get_conf_val "PROBE_SERVER_PORT" "25774")
-    [[ "$p" =~ ^[0-9]+$ ]] || p="25774"
-    echo "$p"
-}
-
-probe_server_default_listen() {
-    if is_ipv6_kernel_enabled && [ "$(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)" = "0" ]; then
-        echo "[::]"
-    else
-        echo "0.0.0.0"
-    fi
-}
-
-probe_server_has_existing_db() {
-    [ -d "$probe_server_data" ] && [ -n "$(find "$probe_server_data" -maxdepth 2 -type f \( -name '*.db' -o -name '*.sqlite*' \) 2>/dev/null | head -n 1)" ]
-}
-
-probe_server_save_conf_key() {
-    local key="$1"
-    local val="$2"
-    mkdir -p "$probe_dir"
-    local tmp_conf="${probe_server_conf}.tmp.$$"
-    (
-        umask 077
-        if [ -f "$probe_server_conf" ]; then
-            grep -v "^${key}=" "$probe_server_conf" > "$tmp_conf" 2>/dev/null || true
-        else
-            : > "$tmp_conf"
-        fi
-        printf '%s=%s\n' "$key" "$(probe_sh_quote "$val")" >> "$tmp_conf"
-    )
-    chmod 600 "$tmp_conf" 2>/dev/null || true
-    mv -f "$tmp_conf" "$probe_server_conf"
-    chmod 600 "$probe_server_conf" 2>/dev/null || true
-}
-
-probe_server_write_conf_all() {
-    local port="$1"
-    local listen="$2"
-    local admin_user="$3"
-    local admin_pass="$4"
-    local stopped="${5:-0}"
-
-    mkdir -p "$probe_dir"
-    local tmp_conf="${probe_server_conf}.tmp.$$"
-    rm -f "$tmp_conf"
-    (
-        umask 077
-        {
-            printf 'PROBE_SERVER_PORT=%s\n' "$(probe_sh_quote "$port")"
-            printf 'PROBE_SERVER_LISTEN=%s\n' "$(probe_sh_quote "$listen")"
-            printf 'PROBE_ADMIN_USER=%s\n' "$(probe_sh_quote "$admin_user")"
-            printf 'PROBE_ADMIN_PASS=%s\n' "$(probe_sh_quote "$admin_pass")"
-            printf 'PROBE_SERVER_STOPPED=%s\n' "$(probe_sh_quote "$stopped")"
-        } > "$tmp_conf"
-    )
-    if [ ! -s "$tmp_conf" ]; then
-        rm -f "$tmp_conf"
-        red "错误: 写入 Komari 主控配置文件失败！"
-        return 1
-    fi
-    chmod 600 "$tmp_conf"
-    mv -f "$tmp_conf" "$probe_server_conf"
-    chmod 600 "$probe_server_conf"
-    return 0
-}
-
-probe_server_write_runner() {
-    mkdir -p "$probe_dir" "$probe_server_data"
-    local tmp_runner="${probe_server_runner}.tmp.$$"
-    cat > "$tmp_runner" << 'EOF'
-#!/bin/sh
-set -eu
-CONF="/opt/komari/server.conf"
-BIN="/opt/komari/komari"
-[ -r "$CONF" ] || { echo "[komari] 主控配置文件不存在或不可读: $CONF" >&2; exit 1; }
-[ -x "$BIN" ] || { echo "[komari] 主控可执行文件不存在: $BIN" >&2; exit 1; }
-. "$CONF"
-PORT="${PROBE_SERVER_PORT:-25774}"
-LISTEN="${PROBE_SERVER_LISTEN:-0.0.0.0}"
-if [ -n "${PROBE_ADMIN_USER:-}" ]; then
-    export ADMIN_USERNAME="$PROBE_ADMIN_USER"
-fi
-if [ -n "${PROBE_ADMIN_PASS:-}" ]; then
-    export ADMIN_PASSWORD="$PROBE_ADMIN_PASS"
-fi
-exec "$BIN" server -l "${LISTEN}:${PORT}"
-EOF
-    chmod 700 "$tmp_runner"
-    mv -f "$tmp_runner" "$probe_server_runner"
-    chmod 700 "$probe_server_runner"
-}
-
-probe_server_allow_port() {
-    local port="$1"
-    [[ "$port" =~ ^[0-9]+$ ]] || return 0
-    command_exists ufw && ufw allow in "${port}/tcp" >/dev/null 2>&1 || true
-    if command_exists firewall-cmd && systemctl is-active firewalld >/dev/null 2>&1; then
-        firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1 || true
-        firewall-cmd --reload >/dev/null 2>&1 || true
-    fi
-    command_exists iptables && (iptables -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || true)
-    command_exists ip6tables && (ip6tables -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || ip6tables -I INPUT 1 -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || true)
-}
-
-probe_server_revoke_port() {
-    local port="$1"
-    [[ "$port" =~ ^[0-9]+$ ]] || return 0
-    command_exists ufw && ufw delete allow in "${port}/tcp" >/dev/null 2>&1 || true
-    if command_exists firewall-cmd && systemctl is-active firewalld >/dev/null 2>&1; then
-        firewall-cmd --permanent --remove-port="${port}/tcp" >/dev/null 2>&1 || true
-        firewall-cmd --reload >/dev/null 2>&1 || true
-    fi
-    command_exists iptables && iptables -D INPUT -p tcp --dport "${port}" -j ACCEPT >/dev/null 2>&1 || true
-    command_exists ip6tables && ip6tables -D INPUT -p tcp --dport "${port}" -j ACCEPT >/dev/null 2>&1 || true
-}
-
-probe_server_check_port_available() {
-    local p="$1"
-    local quiet="${2:-0}"
-    if [[ ! "$p" =~ ^[0-9]+$ ]] || [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
-        [ "$quiet" -ne 1 ] && red "错误: 端口无效，请输入 1 到 65535 之间的数字！"
-        return 1
-    fi
-
-    # 检查是否与 sing-box 的 TCP 协议端口冲突
-    if [ -f "${conf_dir}/inbounds.json" ] && command_exists jq; then
-        if jq -e --argjson p "$p" '
-            .inbounds[] | select(.listen_port == $p and (.type != "hysteria2" and .type != "tuic"))
-        ' "${conf_dir}/inbounds.json" >/dev/null 2>&1; then
-            [ "$quiet" -ne 1 ] && red "错误: 端口 ${p}/tcp 已被 sing-box 节点占用，请更换其他端口！"
-            return 1
-        fi
-    fi
-
-    # 检查是否被系统其他非 komari 服务占用
-    if is_system_port_used "$p" "tcp"; then
-        if ! is_port_owned_by_proc "$p" "tcp" "${probe_server_svc}"; then
-            [ "$quiet" -ne 1 ] && red "错误: 端口 ${p}/tcp 已被系统其他服务占用，请更换其他端口！"
-            return 1
-        fi
-    fi
-    return 0
-}
-
-# 智能推荐可用主控端口 (优先 25774，若被占用自动推荐空闲端口)
-probe_server_recommend_port() {
-    local cand="${1:-25774}"
-    if probe_server_check_port_available "$cand" 1; then
-        echo "$cand"
-        return 0
-    fi
-    local tries=0 rp
-    while [ "$tries" -lt 15 ]; do
-        rp=$(rand_port)
-        if probe_server_check_port_available "$rp" 1; then
-            echo "$rp"
-            return 0
-        fi
-        tries=$((tries + 1))
-    done
-    echo "25774"
-}
-
-probe_server_download_binary() {
-    local force_update="${1:-0}"
-    if [ "$force_update" -ne 1 ] && [ -x "$probe_server_bin" ] && probe_validate_binary "$probe_server_bin"; then
-        return 0
-    fi
-
-    probe_ensure_deps
-
-    local s_arch=""
-    case "$(uname -m)" in
-        x86_64|amd64)        s_arch="amd64" ;;
-        aarch64|arm64)       s_arch="arm64" ;;
-        i386|i686|x86)       s_arch="386" ;;
-        riscv64)             s_arch="riscv64" ;;
-        loongarch64|loong64) s_arch="loong64" ;;
-        *)
-            red "错误: Komari 主控面板官方发布暂不支持当前 CPU 架构 ($(uname -m))！"
-            return 1
-            ;;
-    esac
-
-    mkdir -p "$probe_dir" "$probe_server_data"
-    local dl_url="https://github.com/komari-monitor/komari/releases/latest/download/komari-linux-${s_arch}"
-    local tmp_bin="${probe_server_bin}.tmp.$$"
-
-    yellow "正在下载 Komari 主控面板 (${s_arch})..."
-    rm -f "$tmp_bin"
-    if ! probe_download_file "$dl_url" "$tmp_bin" || ! probe_validate_binary "$tmp_bin"; then
-        rm -f "$tmp_bin"
-        red "错误: Komari 主控面板下载或架构校验失败，请检查服务器访问 GitHub 的网络连通性。"
-        return 1
-    fi
-
-    if [ "$(check_service_raw "$probe_server_svc")" == "running" ]; then
-        manage_service "$probe_server_svc" "stop" >/dev/null 2>&1 || true
-    fi
-
-    mv -f "$tmp_bin" "$probe_server_bin"
-    chmod 755 "$probe_server_bin"
-    return 0
-}
-
-# 等待 Komari 主控 HTTP API 就绪 (最多 15 秒)
-probe_server_wait_ready() {
-    local port="$1"
-    local _i=0 code="" u
-    while [ "$_i" -lt 15 ]; do
-        for u in "http://127.0.0.1:${port}/ping" "http://127.0.0.1:${port}/api/public" "http://[::1]:${port}/ping"; do
-            code=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 1 --max-time 2 "$u" 2>/dev/null || true)
-            if [ -n "$code" ] && [ "$code" != "000" ]; then
-                return 0
-            fi
-        done
-        sleep 1
-        _i=$((_i + 1))
-    done
-    return 1
-}
-
-# 读取主控最近启动日志并剥离 ANSI 颜色转义符
-probe_server_get_clean_logs() {
-    local lines_n="${1:-100}"
-    local logs="" esc=""
-    if [ "$(get_init_system)" == "systemd" ] && command_exists journalctl; then
-        logs=$(journalctl -u "${probe_server_svc}" -n "$lines_n" --no-pager 2>/dev/null || true)
-    elif [ -s "$probe_server_log" ]; then
-        logs=$(tail -n "$lines_n" "$probe_server_log" 2>/dev/null || true)
-    fi
-    esc=$(printf '\033')
-    printf '%s\n' "$logs" | tr -d '\r' | sed "s/${esc}\[[0-9;]*[a-zA-Z]//g"
-}
-
-# 从主控启动日志同时提取初始化用户名与密码 (写入 PROBE_LOG_USER / PROBE_LOG_PASS)
-probe_server_extract_log_creds() {
-    PROBE_LOG_USER=""
-    PROBE_LOG_PASS=""
-    local clean_logs=""
-    clean_logs=$(probe_server_get_clean_logs 100)
-    [ -z "$clean_logs" ] && return 1
-
-    PROBE_LOG_USER=$(printf '%s\n' "$clean_logs" \
-        | sed -n 's/.*[Uu]sername[[:space:]]*[:=][[:space:]]*["'\'']*\([^[:space:],;"'\'']*\)["'\'']*.*/\1/p' \
-        | tail -n 1)
-    PROBE_LOG_PASS=$(printf '%s\n' "$clean_logs" \
-        | sed -n 's/.*[Pp]assword[[:space:]]*[:=][[:space:]]*["'\'']*\([^[:space:],;"'\'']*\)["'\'']*.*/\1/p' \
-        | tail -n 1)
-
-    [ -n "$PROBE_LOG_PASS" ] || return 1
-    return 0
-}
-
-# 兼容保留: 仅输出日志中的初始密码
-probe_server_extract_log_password() {
-    probe_server_extract_log_creds >/dev/null 2>&1 || true
-    printf '%s' "${PROBE_LOG_PASS:-}"
-}
-
-# 从 HTTP 响应头安全提取 Set-Cookie 键值对 (绕过 curl -b 在本地 HTTP 下丢弃 Secure Cookie 的限制)
-probe_extract_cookie_header() {
-    local hdr_file="$1"
-    [ -r "$hdr_file" ] || return 0
-    awk '
-    {
-        sub(/\r$/, "")
-        low = tolower($0)
-        if (low ~ /^set-cookie:[ \t]*/) {
-            sub(/^[^:]*:[ \t]*/, "")
-            sub(/;.*$/, "")
-            if ($0 ~ /^[^=]+=.+/) {
-                if (out != "") out = out "; "
-                out = out $0
-            }
-        }
-    }
-    END { printf "%s", out }
-    ' "$hdr_file"
-}
-
-# 调用 Komari 本地 API: 登录并自动新建节点获取真实 Token
-# 返回码: 0=成功 (结果写入 PROBE_API_TOKEN) | 1=登录失败 | 2=建节点接口失败 | 3=网络/连接异常
-# 详细诊断信息写入 PROBE_API_ERR (避免外层吞掉真实报错)
-probe_api_create_node_token() {
-    local base_url="$1"
-    local username="$2"
-    local password="$3"
-    local node_name="$4"
-    local hdr_file="/tmp/.komari_hdr.$$"
-    local login_body="" add_body="" login_resp="" login_http="" login_body_resp=""
-    local cookie_hdr="" login_bearer="" add_resp="" add_http="" add_body_resp="" token=""
-
-    PROBE_API_TOKEN=""
-    PROBE_API_ERR=""
-
-    rm -f "$hdr_file"
-    (umask 077; : > "$hdr_file")
-
-    if command_exists jq; then
-        login_body=$(jq -cn --arg u "$username" --arg p "$password" '{username:$u, password:$p}')
-        add_body=$(jq -cn --arg n "$node_name" '{name:$n}')
-    else
-        login_body=$(printf '{"username":"%s","password":"%s"}' "$(probe_json_escape "$username")" "$(probe_json_escape "$password")")
-        add_body=$(printf '{"name":"%s"}' "$(probe_json_escape "$node_name")")
-    fi
-
-    login_resp=$(curl -sS --connect-timeout 3 --max-time 8 \
-        -D "$hdr_file" \
-        -H "Content-Type: application/json" \
-        -H "Origin: ${base_url}" \
-        -H "Referer: ${base_url}/" \
-        -X POST "${base_url}/api/login" \
-        -d "$login_body" \
-        -w "\n%{http_code}" 2>&1 || true)
-    login_http=$(printf '%s\n' "$login_resp" | tail -n 1)
-    login_body_resp=$(printf '%s\n' "$login_resp" | sed '$d' | tr -d '\r\n' | cut -c1-200)
-
-    if [[ ! "$login_http" =~ ^[0-9]{3}$ ]] || [ "$login_http" = "000" ]; then
-        rm -f "$hdr_file"
-        PROBE_API_ERR="无法连接主控登录接口 (${base_url}/api/login): ${login_body_resp:-连接超时/被拒绝}"
-        return 3
-    fi
-
-    if [ "$login_http" != "200" ] || printf '%s' "$login_body_resp" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"error"'; then
-        rm -f "$hdr_file"
-        PROBE_API_ERR="登录接口 (/api/login) 失败 [HTTP ${login_http}]: ${login_body_resp:-无响应体}"
-        return 1
-    fi
-
-    cookie_hdr=$(probe_extract_cookie_header "$hdr_file")
-    rm -f "$hdr_file"
-
-    if [ -z "$cookie_hdr" ] && [ -n "$login_body_resp" ]; then
-        if command_exists jq; then
-            login_bearer=$(printf '%s' "$login_body_resp" | jq -r '.token // .data.token // empty' 2>/dev/null)
-        else
-            login_bearer=$(printf '%s' "$login_body_resp" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
-        fi
-    fi
-
-    if [ -z "$cookie_hdr" ] && [ -z "$login_bearer" ]; then
-        PROBE_API_ERR="登录返回 HTTP 200 但响应头未返回 Set-Cookie 会话凭据: ${login_body_resp:-无响应体}"
-        return 2
-    fi
-
-    local auth_headers=(-H "Content-Type: application/json" -H "Origin: ${base_url}" -H "Referer: ${base_url}/")
-    [ -n "$cookie_hdr" ] && auth_headers+=(-H "Cookie: ${cookie_hdr}")
-    [ -n "$login_bearer" ] && auth_headers+=(-H "Authorization: Bearer ${login_bearer}")
-
-    add_resp=$(curl -sS --connect-timeout 3 --max-time 8 \
-        "${auth_headers[@]}" \
-        -X POST "${base_url}/api/admin/client/add" \
-        -d "$add_body" \
-        -w "\n%{http_code}" 2>&1 || true)
-    add_http=$(printf '%s\n' "$add_resp" | tail -n 1)
-    add_body_resp=$(printf '%s\n' "$add_resp" | sed '$d' | tr -d '\r\n' | cut -c1-200)
-
-    if [[ ! "$add_http" =~ ^[0-9]{3}$ ]] || [ "$add_http" = "000" ]; then
-        PROBE_API_ERR="建节点接口 (/api/admin/client/add) 连接异常: ${add_body_resp:-连接超时}"
-        return 3
-    fi
-
-    if [ "$add_http" != "200" ] || printf '%s' "$add_body_resp" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"error"'; then
-        PROBE_API_ERR="登录成功，但建节点接口 (/api/admin/client/add) 失败 [HTTP ${add_http}]: ${add_body_resp:-无响应体}"
-        return 2
-    fi
-
-    if [ -n "$add_body_resp" ]; then
-        if command_exists jq; then
-            token=$(printf '%s' "$add_body_resp" | jq -r '.token // .data.token // empty' 2>/dev/null)
-        else
-            token=$(printf '%s' "$add_body_resp" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
-        fi
-    fi
-
-    if [ -n "$token" ] && [ "$token" != "null" ]; then
-        PROBE_API_TOKEN="$token"
-        PROBE_API_ERR=""
-        return 0
-    fi
-
-    PROBE_API_ERR="建节点接口返回 HTTP 200 但未解析到 token 字段: ${add_body_resp:-无响应体}"
-    return 2
-}
-
-# 智能多凭据尝试自动配对本机主控 (按 配置账密 -> 日志真实账密 -> admin+配置密码 依次尝试)
-# 成功时自动同步真实生效的账号密码到 /opt/komari/server.conf，并设置 PROBE_API_TOKEN / PROBE_PAIRED_USER / PROBE_PAIRED_PASS
-probe_api_auto_pair_local() {
-    local base_url="$1"
-    local cfg_user="$2"
-    local cfg_pass="$3"
-    local node_name="$4"
-    local rc=1
-
-    PROBE_API_TOKEN=""
-    PROBE_API_ERR=""
-    PROBE_PAIRED_USER="$cfg_user"
-    PROBE_PAIRED_PASS="$cfg_pass"
-
-    # 尝试 1: 使用当前配置的账号密码
-    if [ -n "$cfg_pass" ]; then
-        rc=0
-        probe_api_create_node_token "$base_url" "$cfg_user" "$cfg_pass" "$node_name" || rc=$?
-        if [ "$rc" -eq 0 ]; then
-            return 0
-        fi
-        # 若登录已成功只是建节点接口出错 (rc=2) 或网络不通 (rc=3)，无需重复换密码触发限流
-        if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
-            return "$rc"
-        fi
-    fi
-
-    # 尝试 2: 从主控启动日志同时提取实际初始化的 用户名 + 密码 (兼容忽略 ADMIN_USERNAME/ADMIN_PASSWORD 的版本)
-    if probe_server_extract_log_creds; then
-        local lu="${PROBE_LOG_USER:-admin}"
-        local lp="${PROBE_LOG_PASS}"
-        if [ "$lu" != "$cfg_user" ] || [ "$lp" != "$cfg_pass" ]; then
-            yellow "检测到主控日志初始化凭据 (账号: ${lu})，正在自动重试配对..."
-            rc=0
-            probe_api_create_node_token "$base_url" "$lu" "$lp" "$node_name" || rc=$?
-            if [ "$rc" -eq 0 ]; then
-                PROBE_PAIRED_USER="$lu"
-                PROBE_PAIRED_PASS="$lp"
-                probe_server_save_conf_key "PROBE_ADMIN_USER" "$lu"
-                probe_server_save_conf_key "PROBE_ADMIN_PASS" "$lp"
-                return 0
-            fi
-            if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
-                return "$rc"
-            fi
-        fi
-    fi
-
-    # 尝试 3: 若自定义了非 admin 用户名，测试主控是否仅采纳了密码而保留了默认账号 admin
-    if [ "$cfg_user" != "admin" ] && [ -n "$cfg_pass" ]; then
-        rc=0
-        probe_api_create_node_token "$base_url" "admin" "$cfg_pass" "$node_name" || rc=$?
-        if [ "$rc" -eq 0 ]; then
-            PROBE_PAIRED_USER="admin"
-            PROBE_PAIRED_PASS="$cfg_pass"
-            probe_server_save_conf_key "PROBE_ADMIN_USER" "admin"
-            return 0
-        fi
-    fi
-
-    return "$rc"
-}
-
-probe_server_register_and_start() {
-    local silent_summary="${1:-0}"
-    local init_sys
-    init_sys=$(get_init_system)
-    if [ "$init_sys" == "unknown" ]; then
-        red "错误: 未检测到 systemd 或 OpenRC，无法注册 Komari 主控服务！"
-        return 1
-    fi
-
-    probe_server_write_runner
-    touch "$probe_server_log" 2>/dev/null || true
-
-    if [ "$init_sys" == "systemd" ]; then
-        cat > "/etc/systemd/system/${probe_server_svc}.service" << EOF
-[Unit]
-Description=Komari Monitoring Dashboard Server
-After=network-online.target
-Wants=network-online.target
-StartLimitIntervalSec=0
-
-[Service]
-Type=simple
-WorkingDirectory=${probe_dir}
-ExecStart=${probe_server_runner}
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-        systemctl daemon-reload
-        systemctl enable "${probe_server_svc}" >/dev/null 2>&1 || true
-        systemctl restart "${probe_server_svc}"
-    else
-        if [ -x /sbin/supervise-daemon ] || command_exists supervise-daemon; then
-            cat > "/etc/init.d/${probe_server_svc}" << EOF
-#!/sbin/openrc-run
-name="${probe_server_svc}"
-description="Komari Monitoring Dashboard Server"
-supervisor="supervise-daemon"
-respawn_delay=5
-respawn_max=0
-directory="${probe_dir}"
-command="${probe_server_runner}"
-output_log="${probe_server_log}"
-error_log="${probe_server_log}"
-
-depend() {
-    need net
-    after firewall
-}
-EOF
-        else
-            cat > "/etc/init.d/${probe_server_svc}" << EOF
-#!/sbin/openrc-run
-name="${probe_server_svc}"
-description="Komari Monitoring Dashboard Server"
-directory="${probe_dir}"
-command="${probe_server_runner}"
-command_background=true
-pidfile="/run/${probe_server_svc}.pid"
-output_log="${probe_server_log}"
-error_log="${probe_server_log}"
-
-depend() {
-    need net
-    after firewall
-}
-EOF
-        fi
-        chmod +x "/etc/init.d/${probe_server_svc}"
-        rc-update add "${probe_server_svc}" default >/dev/null 2>&1 || true
-        rc-service "${probe_server_svc}" stop >/dev/null 2>&1 || true
-        rc-service "${probe_server_svc}" zap >/dev/null 2>&1 || true
-        kill_service_residual "${probe_server_svc}"
-        rc-service "${probe_server_svc}" start >/dev/null 2>&1
-    fi
-
-    probe_server_save_conf_key "PROBE_SERVER_STOPPED" "0"
-    record_service_pid "${probe_server_svc}" >/dev/null 2>&1 || true
-
-    local port
-    port=$(probe_server_get_port)
-    yellow "正在等待 Komari 主控面板完成初始化..."
-    if probe_server_wait_ready "$port"; then
-        sleep 1
-    else
-        sleep 2
-    fi
-
-    if is_process_alive "${probe_server_bin}" "${probe_server_svc}"; then
-        [ "$silent_summary" -eq 1 ] && return 0
-        probe_show_access_summary "server"
-        return 0
-    else
-        red "Komari 主控面板启动后未检测到存活进程，最近错误日志如下:"
-        probe_server_show_logs 15
-        return 1
-    fi
-}
-
-probe_show_access_summary() {
-    local mode="${1:-all}"
-    local node_label="${2:-}"
-    local port pub_v4 pub_v6 admin_u admin_p log_u="" log_pw=""
-    port=$(probe_server_get_port)
-    pub_v4=$(detect_ipv4)
-    pub_v6=$(detect_ipv6)
-    admin_u=$(probe_server_get_conf_val "PROBE_ADMIN_USER" "admin")
-    admin_p=$(probe_server_get_conf_val "PROBE_ADMIN_PASS" "")
-    if probe_server_extract_log_creds; then
-        log_u="${PROBE_LOG_USER:-}"
-        log_pw="${PROBE_LOG_PASS:-}"
-    fi
-
-    echo ""
-    if [ "$mode" == "all" ]; then
-        green "============= Komari 探针 (主控 + 本机被控) 部署完成 ============="
-    else
-        green "================== Komari 主控面板访问信息 =================="
-    fi
-    [ -n "$pub_v4" ] && echo -e " 网页访问地址 (IPv4) : ${skyblue}http://${pub_v4}:${port}${re}"
-    [ -n "$pub_v6" ] && echo -e " 网页访问地址 (IPv6) : ${skyblue}http://[${pub_v6}]:${port}${re}"
-    [ -z "$pub_v4" ] && [ -z "$pub_v6" ] && echo -e " 网页访问地址        : ${skyblue}http://<你的VPS公网IP>:${port}${re}"
-    echo -e " 本机回环直连地址    : ${green}http://127.0.0.1:${port}${re}"
-    echo -e " 管理员账号          : ${purple}${admin_u}${re}"
-    if [ -n "$admin_p" ]; then
-        echo -e " 管理员密码          : ${purple}${admin_p}${re}"
-    elif [ -n "$log_pw" ]; then
-        echo -e " 初始随机密码 (日志) : ${purple}${log_pw}${re}"
-    else
-        echo -e " 管理员密码          : ${yellow}使用已有数据库密码 (若遗忘可在选项 1/2 重置数据库)${re}"
-    fi
-    if [ -n "$log_pw" ] && { [ -n "$log_u" ] && [ "$log_u" != "$admin_u" ] || [ "$log_pw" != "$admin_p" ]; }; then
-        echo -e " 日志检测初始凭据    : ${yellow}账号=${log_u:-admin} / 密码=${log_pw}${re}"
-    fi
-    if [ -n "$node_label" ]; then
-        echo -e " 本机监控节点        : ${green}${node_label} (已自动配对并上报，打开网页即可看到在线数据！)${re}"
-    fi
-    echo -e " 数据存储目录        : ${probe_server_data}"
-    echo -e " 防火墙提醒          : 本机已放行 ${port}/tcp；如使用云厂商控制台安全组，请同步放行 ${port}/tcp"
-    if [ "$mode" != "all" ]; then
-        echo -e " 后续接入本机        : 进菜单 14 选 [3] 可单独接入本机被控探针，或选 [1] 一键自动配对"
-    fi
-    green "=================================================================="
-}
-
-probe_server_install() {
-    local interactive="${1:-0}"
-    local cli_port="${2:-}"
-    local silent_summary="${3:-0}"
-    local prev_port=""
-    local cur_port="25774"
-    local cur_listen=""
-    local cur_user="admin"
-    local cur_pass=""
-    local reset_db=0
-
-    if [ -r "$probe_server_conf" ]; then
-        prev_port=$(probe_server_get_port)
-        cur_port="$prev_port"
-        cur_listen=$(probe_server_get_conf_val "PROBE_SERVER_LISTEN" "")
-        cur_user=$(probe_server_get_conf_val "PROBE_ADMIN_USER" "admin")
-        cur_pass=$(probe_server_get_conf_val "PROBE_ADMIN_PASS" "")
-    fi
-
-    [ -n "${ENV_PROBE_SERVER_PORT:-}" ] && cur_port="$ENV_PROBE_SERVER_PORT"
-    [ -n "${ENV_PROBE_SERVER_LISTEN:-}" ] && cur_listen="$ENV_PROBE_SERVER_LISTEN"
-    [ -n "${ENV_PROBE_ADMIN_USER:-}" ] && cur_user="$ENV_PROBE_ADMIN_USER"
-    [ -n "${ENV_PROBE_ADMIN_PASS:-}" ] && cur_pass="$ENV_PROBE_ADMIN_PASS"
-    [ -n "$cli_port" ] && cur_port="$cli_port"
-    [ -z "$cur_listen" ] && cur_listen=$(probe_server_default_listen)
-
-    local has_db=0
-    probe_server_has_existing_db && has_db=1
-
-    if [ "$interactive" -eq 1 ]; then
-        echo ""
-        green "=== 配置 Komari 主控面板 (Server 网页端，直接回车均采用推荐默认) ==="
-        if [ "$has_db" -eq 1 ]; then
-            reading "检测到已有 Komari 主控数据库，是否清空重置并用新密码初始化? (y/n，回车默认 n 保留原数据): " reset_yn
-            if [[ "$reset_yn" =~ ^[yY]$ ]]; then
-                reset_db=1
-                has_db=0
-            fi
-        fi
-
-        local rec_port
-        rec_port=$(probe_server_recommend_port "$cur_port")
-        local in_port=""
-        while true; do
-            reading "1) 主控面板监听端口 (1-65535，直接回车默认 ${rec_port}): " in_port
-            in_port="${in_port:-$rec_port}"
-            if probe_server_check_port_available "$in_port"; then
-                cur_port="$in_port"
-                break
-            fi
-            rec_port=$(probe_server_recommend_port "$(rand_port)")
-        done
-
-        echo ""
-        green "2) 请选择主控监听地址:"
-        green "   1. 自动双栈 / 全网监听 (${cur_listen})  [推荐]"
-        green "   2. 仅 IPv4 监听 (0.0.0.0)"
-        green "   3. 仅本机回环 (127.0.0.1，仅配合同机反代时选)"
-        local listen_choice=""
-        reading "请输入选择 (1-3，回车默认 1): " listen_choice
-        case "$listen_choice" in
-            2) cur_listen="0.0.0.0" ;;
-            3) cur_listen="127.0.0.1" ;;
-            *) ;;
-        esac
-
-        echo ""
-        local in_user="" in_pass=""
-        reading "3) 后台管理员账号 (直接回车默认 ${cur_user}): " in_user
-        [ -n "$in_user" ] && cur_user="$in_user"
-
-        if [ "$has_db" -eq 0 ]; then
-            local rec_pass="${cur_pass:-$(probe_rand_pass)}"
-            reading "4) 后台管理员密码 (直接回车使用推荐随机密码 ${rec_pass}): " in_pass
-            cur_pass="${in_pass:-$rec_pass}"
-        else
-            if [ -n "$cur_pass" ]; then
-                reading "4) 当前数据库管理员密码 (回车沿用已保存密码 $(probe_mask_secret "$cur_pass")，用于自动接入本机探针): " in_pass
-                [ -n "$in_pass" ] && cur_pass="$in_pass"
-            else
-                local log_pw=""
-                if probe_server_extract_log_creds; then
-                    log_pw="${PROBE_LOG_PASS}"
-                    [ -n "${PROBE_LOG_USER:-}" ] && [ -z "$in_user" ] && cur_user="${PROBE_LOG_USER}"
-                fi
-                if [ -n "$log_pw" ]; then
-                    reading "4) 当前数据库管理员密码 (回车使用日志中的初始密码 ${log_pw}): " in_pass
-                    cur_pass="${in_pass:-$log_pw}"
-                else
-                    reading "4) 当前数据库管理员密码 (回车跳过，稍后可手动粘贴 Token): " in_pass
-                    [ -n "$in_pass" ] && cur_pass="$in_pass"
-                fi
-            fi
-        fi
-    else
-        cur_port=$(probe_server_recommend_port "$cur_port")
-        probe_server_check_port_available "$cur_port" || return 1
-        [ -z "$cur_user" ] && cur_user="admin"
-        if [ "$has_db" -eq 0 ] && [ -z "$cur_pass" ]; then
-            cur_pass=$(probe_rand_pass)
-        elif [ "$has_db" -eq 1 ] && [ -z "$cur_pass" ]; then
-            cur_pass=$(probe_server_extract_log_password)
-        fi
-    fi
-
-    probe_server_download_binary 0 || return 1
-
-    if [ "$reset_db" -eq 1 ]; then
-        yellow "正在停止主控并重置旧数据库..."
-        manage_service "$probe_server_svc" "stop" >/dev/null 2>&1 || true
-        rm -rf "${probe_server_data:?}"/* 2>/dev/null || true
-    fi
-
-    probe_server_write_conf_all "$cur_port" "$cur_listen" "$cur_user" "$cur_pass" "0" || return 1
-
-    if [ -n "$prev_port" ] && { [ "$prev_port" != "$cur_port" ] || [ "$cur_listen" = "127.0.0.1" ]; }; then
-        probe_server_revoke_port "$prev_port"
-    fi
-    if [ "$cur_listen" != "127.0.0.1" ]; then
-        probe_server_allow_port "$cur_port"
-    fi
-
-    probe_server_register_and_start "$silent_summary"
-}
-
-probe_server_start() {
-    if [ ! -x "$probe_server_bin" ] || [ ! -f "$probe_server_conf" ] || ! is_service_registered "$probe_server_svc"; then
-        yellow "Komari 主控面板尚未安装或配置，请先选择 [1. 一键安装] 或 [2. 仅安装主控面板]。"
-        return 1
-    fi
-    probe_server_write_runner
-    local port listen
-    port=$(probe_server_get_port)
-    listen=$(probe_server_get_conf_val "PROBE_SERVER_LISTEN" "0.0.0.0")
-    [ "$listen" != "127.0.0.1" ] && probe_server_allow_port "$port"
-
-    case "$(get_init_system)" in
-        systemd) systemctl enable "${probe_server_svc}" >/dev/null 2>&1 || true ;;
-        openrc)  rc-update add "${probe_server_svc}" default >/dev/null 2>&1 || true ;;
-    esac
-    probe_server_save_conf_key "PROBE_SERVER_STOPPED" "0"
-    if manage_service "${probe_server_svc}" "start"; then
-        sleep 1
-        if is_process_alive "${probe_server_bin}" "${probe_server_svc}"; then
-            green "Komari 主控面板已启动并恢复开机自启 (端口: ${port}/tcp)！"
-            return 0
-        fi
-    fi
-    red "Komari 主控面板启动失败，最近日志如下:"
-    probe_server_show_logs 15
-    return 1
-}
-
-probe_server_stop() {
-    if [ ! -x "$probe_server_bin" ] && [ ! -f "$probe_server_conf" ] && ! is_service_registered "$probe_server_svc"; then
-        yellow "Komari 主控面板尚未安装，无需停止。"
-        return 0
-    fi
-    [ -f "$probe_server_conf" ] && probe_server_save_conf_key "PROBE_SERVER_STOPPED" "1"
-    manage_service "${probe_server_svc}" "stop" >/dev/null 2>&1 || true
-    case "$(get_init_system)" in
-        systemd) systemctl disable "${probe_server_svc}" >/dev/null 2>&1 || true ;;
-        openrc)  rc-update del "${probe_server_svc}" default >/dev/null 2>&1 || true ;;
-    esac
-    yellow "Komari 主控面板已停止并取消开机自启 (配置与历史数据已保留，看门狗不会自动拉起)。"
-}
-
-probe_server_restart() {
-    if [ ! -x "$probe_server_bin" ] || [ ! -f "$probe_server_conf" ] || ! is_service_registered "$probe_server_svc"; then
-        yellow "Komari 主控面板尚未安装！"
-        return 1
-    fi
-    probe_server_write_runner
-    probe_server_save_conf_key "PROBE_SERVER_STOPPED" "0"
-    if manage_service "${probe_server_svc}" "restart"; then
-        sleep 1
-        if is_process_alive "${probe_server_bin}" "${probe_server_svc}"; then
-            green "Komari 主控面板已重启！"
-            return 0
-        fi
-    fi
-    red "Komari 主控面板重启失败，最近日志如下:"
-    probe_server_show_logs 15
-    return 1
-}
-
-probe_server_update() {
-    if [ ! -x "$probe_server_bin" ] && ! is_service_registered "$probe_server_svc"; then
-        yellow "Komari 主控面板尚未安装，请先安装主控面板。"
-        return 1
-    fi
-
-    local was_running=0
-    [ "$(check_service_raw "$probe_server_svc")" == "running" ] && was_running=1
-
-    probe_server_download_binary 1 || return 1
-    probe_server_write_runner
-
-    if [ "$was_running" -eq 1 ]; then
-        if manage_service "${probe_server_svc}" "restart"; then
-            sleep 1
-            if is_process_alive "${probe_server_bin}" "${probe_server_svc}"; then
-                green "Komari 主控面板已更新至官方最新版并重新启动！"
-                return 0
-            fi
-        fi
-        red "Komari 主控面板更新完成，但重启失败，最近日志如下:"
-        probe_server_show_logs 15
-        return 1
-    else
-        green "Komari 主控面板二进制已更新至官方最新版 (当前保持已停止状态)。"
-        return 0
-    fi
-}
-
-probe_server_uninstall() {
-    local remove_data="${1:-1}"
-    local old_port=""
-    [ -r "$probe_server_conf" ] && old_port=$(probe_server_get_port)
-
-    yellow "正在卸载 Komari 主控面板 (不影响 sing-box 与被控端)..."
-    clear_service_pid "${probe_server_svc}"
-    case "$(get_init_system)" in
-        systemd)
-            systemctl stop "${probe_server_svc}" >/dev/null 2>&1 || true
-            systemctl disable "${probe_server_svc}" >/dev/null 2>&1 || true
-            rm -f "/etc/systemd/system/${probe_server_svc}.service"
-            systemctl daemon-reload >/dev/null 2>&1 || true
-            ;;
-        openrc)
-            rc-service "${probe_server_svc}" stop >/dev/null 2>&1 || true
-            rc-service "${probe_server_svc}" zap >/dev/null 2>&1 || true
-            rc-update del "${probe_server_svc}" default >/dev/null 2>&1 || true
-            rm -f "/etc/init.d/${probe_server_svc}"
-            ;;
-    esac
-
-    kill_service_residual "${probe_server_svc}"
-    [ -n "$old_port" ] && probe_server_revoke_port "$old_port"
-
-    rm -f "$probe_server_bin" "${probe_server_bin}".tmp.* \
-          "$probe_server_conf" "${probe_server_conf}".tmp.* \
-          "$probe_server_runner" "${probe_server_runner}".tmp.* \
-          "${probe_dir}/.server_last_pid" "$probe_server_log" \
-          "/run/${probe_server_svc}.pid" 2>/dev/null || true
-
-    if [ "$remove_data" -eq 1 ]; then
-        rm -rf "$probe_server_data" 2>/dev/null || true
-    fi
-
-    rmdir "$probe_dir" 2>/dev/null || true
-    if [ "$remove_data" -eq 1 ]; then
-        green "Komari 主控面板及历史数据已彻底卸载 (防火墙端口已撤销)！"
-    else
-        green "Komari 主控面板程序已卸载 (历史数据目录 ${probe_server_data} 已保留)！"
-    fi
-}
-
-probe_server_show_logs() {
-    local lines_n="${1:-30}"
-    echo ""
-    green "=== Komari 主控面板最近运行日志 ==="
-    if [ "$(get_init_system)" == "systemd" ] && command_exists journalctl; then
-        journalctl -u "${probe_server_svc}" -n "$lines_n" --no-pager 2>/dev/null || yellow "暂无 systemd 日志。"
-    elif [ -s "$probe_server_log" ]; then
-        tail -n "$lines_n" "$probe_server_log"
-    else
-        yellow "暂无主控面板运行日志。"
-    fi
-}
-
-# ---------- Komari 被控端 (Agent) ----------
-probe_load_conf() {
-    if [ -r "$probe_conf" ]; then
-        # shellcheck disable=SC1090
-        . "$probe_conf"
-    fi
-}
-
-probe_save_conf_key() {
-    local key="$1"
-    local val="$2"
-    mkdir -p "$probe_dir"
-    local tmp_conf="${probe_conf}.tmp.$$"
-    (
-        umask 077
-        if [ -f "$probe_conf" ]; then
-            grep -v "^${key}=" "$probe_conf" > "$tmp_conf" 2>/dev/null || true
-        else
-            : > "$tmp_conf"
-        fi
-        printf '%s=%s\n' "$key" "$(probe_sh_quote "$val")" >> "$tmp_conf"
-    )
-    chmod 600 "$tmp_conf" 2>/dev/null || true
-    mv -f "$tmp_conf" "$probe_conf"
-    chmod 600 "$probe_conf" 2>/dev/null || true
-}
-
-probe_write_conf_all() {
-    local ep="$1"
-    local tk="$2"
-    local adk="$3"
-    local dis_ssh="$4"
-    local dis_upd="$5"
-    local ign_cert="$6"
-    local adk_flag="${7:---auto-discovery}"
-    local stopped="${8:-0}"
-
-    mkdir -p "$probe_dir"
-    local tmp_conf="${probe_conf}.tmp.$$"
-    rm -f "$tmp_conf"
-    (
-        umask 077
-        {
-            printf 'PROBE_ENDPOINT=%s\n' "$(probe_sh_quote "$ep")"
-            printf 'PROBE_TOKEN=%s\n' "$(probe_sh_quote "$tk")"
-            printf 'PROBE_AUTO_DISCOVERY_KEY=%s\n' "$(probe_sh_quote "$adk")"
-            printf 'PROBE_DISABLE_WEB_SSH=%s\n' "$(probe_sh_quote "$dis_ssh")"
-            printf 'PROBE_DISABLE_AUTO_UPDATE=%s\n' "$(probe_sh_quote "$dis_upd")"
-            printf 'PROBE_IGNORE_UNSAFE_CERT=%s\n' "$(probe_sh_quote "$ign_cert")"
-            printf 'PROBE_ADK_FLAG=%s\n' "$(probe_sh_quote "$adk_flag")"
-            printf 'PROBE_STOPPED=%s\n' "$(probe_sh_quote "$stopped")"
-        } > "$tmp_conf"
-    )
-    if [ ! -s "$tmp_conf" ]; then
-        rm -f "$tmp_conf"
-        red "错误: 写入探针配置文件失败！"
-        return 1
-    fi
-    chmod 600 "$tmp_conf"
-    mv -f "$tmp_conf" "$probe_conf"
-    chmod 600 "$probe_conf"
-    return 0
-}
-
-probe_write_runner() {
-    mkdir -p "$probe_dir"
-    local tmp_runner="${probe_runner}.tmp.$$"
-    cat > "$tmp_runner" << 'EOF'
-#!/bin/sh
-set -eu
-CONF="/opt/komari/agent.conf"
-BIN="/opt/komari/komari-agent"
-[ -r "$CONF" ] || { echo "[komari-agent] 配置文件不存在或不可读: $CONF" >&2; exit 1; }
-[ -x "$BIN" ] || { echo "[komari-agent] 可执行文件不存在: $BIN" >&2; exit 1; }
-. "$CONF"
-set --
-if [ -n "${PROBE_ENDPOINT:-}" ]; then
-    set -- "$@" -e "$PROBE_ENDPOINT"
-fi
-if [ -n "${PROBE_TOKEN:-}" ]; then
-    set -- "$@" -t "$PROBE_TOKEN"
-elif [ -n "${PROBE_AUTO_DISCOVERY_KEY:-}" ]; then
-    set -- "$@" "${PROBE_ADK_FLAG:---auto-discovery}" "$PROBE_AUTO_DISCOVERY_KEY"
-fi
-if [ "${PROBE_DISABLE_WEB_SSH:-true}" = "true" ]; then
-    set -- "$@" --disable-web-ssh
-fi
-if [ "${PROBE_DISABLE_AUTO_UPDATE:-true}" = "true" ]; then
-    set -- "$@" --disable-auto-update
-fi
-if [ "${PROBE_IGNORE_UNSAFE_CERT:-false}" = "true" ]; then
-    set -- "$@" --ignore-unsafe-cert
-fi
-exec "$BIN" "$@"
-EOF
-    chmod 700 "$tmp_runner"
-    mv -f "$tmp_runner" "$probe_runner"
-    chmod 700 "$probe_runner"
-}
-
-probe_detect_adk_flag() {
-    local bin_to_check="${1:-$probe_bin}"
-    local help_out=""
-    if [ -x "$bin_to_check" ]; then
-        help_out=$("$bin_to_check" -h 2>&1 || "$bin_to_check" --help 2>&1 || true)
-    fi
-    if printf '%s' "$help_out" | grep -q -- '--auto-discovery-key'; then
-        echo "--auto-discovery-key"
-    elif printf '%s' "$help_out" | grep -q -- '--auto-discovery'; then
-        echo "--auto-discovery"
-    else
-        echo "--auto-discovery"
-    fi
-}
-
-probe_resolve_vars() {
-    PROBE_ENDPOINT=""
-    PROBE_TOKEN=""
-    PROBE_AUTO_DISCOVERY_KEY=""
-    PROBE_DISABLE_WEB_SSH="true"
-    PROBE_DISABLE_AUTO_UPDATE="true"
-    PROBE_IGNORE_UNSAFE_CERT="false"
-    PROBE_ADK_FLAG="--auto-discovery"
-    PROBE_STOPPED="0"
-
-    probe_load_conf
-
-    [ -n "${ENV_PROBE_ENDPOINT:-}" ] && PROBE_ENDPOINT="$ENV_PROBE_ENDPOINT"
-
-    # 外部环境变量切换认证模式时自动清除互斥的旧凭据，避免旧 Token 覆盖新 AutoDiscoveryKey
-    if [ -n "${ENV_PROBE_TOKEN:-}" ] && [ -z "${ENV_PROBE_AUTO_DISCOVERY_KEY:-}" ]; then
-        PROBE_TOKEN="$ENV_PROBE_TOKEN"
-        PROBE_AUTO_DISCOVERY_KEY=""
-    elif [ -n "${ENV_PROBE_AUTO_DISCOVERY_KEY:-}" ] && [ -z "${ENV_PROBE_TOKEN:-}" ]; then
-        PROBE_AUTO_DISCOVERY_KEY="$ENV_PROBE_AUTO_DISCOVERY_KEY"
-        PROBE_TOKEN=""
-    else
-        [ -n "${ENV_PROBE_TOKEN:-}" ] && PROBE_TOKEN="$ENV_PROBE_TOKEN"
-        [ -n "${ENV_PROBE_AUTO_DISCOVERY_KEY:-}" ] && PROBE_AUTO_DISCOVERY_KEY="$ENV_PROBE_AUTO_DISCOVERY_KEY"
-    fi
-
-    [ -n "${ENV_PROBE_DISABLE_WEB_SSH:-}" ] && PROBE_DISABLE_WEB_SSH="$ENV_PROBE_DISABLE_WEB_SSH"
-    [ -n "${ENV_PROBE_DISABLE_AUTO_UPDATE:-}" ] && PROBE_DISABLE_AUTO_UPDATE="$ENV_PROBE_DISABLE_AUTO_UPDATE"
-    [ -n "${ENV_PROBE_IGNORE_UNSAFE_CERT:-}" ] && PROBE_IGNORE_UNSAFE_CERT="$ENV_PROBE_IGNORE_UNSAFE_CERT"
-
-    PROBE_DISABLE_WEB_SSH=$(probe_norm_bool "${PROBE_DISABLE_WEB_SSH:-true}")
-    PROBE_DISABLE_AUTO_UPDATE=$(probe_norm_bool "${PROBE_DISABLE_AUTO_UPDATE:-true}")
-    PROBE_IGNORE_UNSAFE_CERT=$(probe_norm_bool "${PROBE_IGNORE_UNSAFE_CERT:-false}")
-}
-
-probe_download_binary() {
-    local force_update="${1:-0}"
-    if [ "$force_update" -ne 1 ] && [ -x "$probe_bin" ] && probe_validate_binary "$probe_bin"; then
-        return 0
-    fi
-
-    probe_ensure_deps
-
-    local arch_candidates=()
-    case "$(uname -m)" in
-        x86_64|amd64)        arch_candidates=("amd64") ;;
-        aarch64|arm64)       arch_candidates=("arm64") ;;
-        i386|i686|x86)       arch_candidates=("386") ;;
-        armv7l|armv6l)       arch_candidates=("armv7" "arm") ;;
-        riscv64)             arch_candidates=("riscv64") ;;
-        loongarch64|loong64) arch_candidates=("loong64") ;;
-        *)
-            red "错误: Komari 被控端暂不支持当前 CPU 架构 ($(uname -m))！"
-            return 1
-            ;;
-    esac
-
-    mkdir -p "$probe_dir"
-    local tmp_bin="${probe_bin}.tmp.$$"
-    local dl_ok=0 cand dl_url
-
-    for cand in "${arch_candidates[@]}"; do
-        dl_url="https://github.com/komari-monitor/komari-agent/releases/latest/download/komari-agent-linux-${cand}"
-        yellow "正在下载 Komari 被控端 Agent (${cand})..."
-        rm -f "$tmp_bin"
-        if probe_download_file "$dl_url" "$tmp_bin" && probe_validate_binary "$tmp_bin"; then
-            dl_ok=1
-            break
-        fi
-    done
-
-    if [ "$dl_ok" -ne 1 ]; then
-        rm -f "$tmp_bin"
-        red "错误: Komari 被控端下载或架构校验失败，请检查服务器访问 GitHub 的网络连通性。"
-        return 1
-    fi
-
-    if [ "$(check_service_raw "$probe_svc")" == "running" ]; then
-        manage_service "$probe_svc" "stop" >/dev/null 2>&1 || true
-    fi
-
-    mv -f "$tmp_bin" "$probe_bin"
-    chmod 755 "$probe_bin"
-    return 0
-}
-
-probe_register_and_start_service() {
-    local silent_ok="${1:-0}"
-    local init_sys
-    init_sys=$(get_init_system)
-    if [ "$init_sys" == "unknown" ]; then
-        red "错误: 未检测到 systemd 或 OpenRC，无法注册 Komari 被控探针服务！"
-        return 1
-    fi
-
-    probe_write_runner
-    touch "$probe_log" 2>/dev/null || true
-
-    if [ "$init_sys" == "systemd" ]; then
-        cat > "/etc/systemd/system/${probe_svc}.service" << EOF
-[Unit]
-Description=Komari Monitoring Agent
-After=network-online.target
-Wants=network-online.target
-StartLimitIntervalSec=0
-
-[Service]
-Type=simple
-WorkingDirectory=${probe_dir}
-ExecStart=${probe_runner}
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-        systemctl daemon-reload
-        systemctl enable "${probe_svc}" >/dev/null 2>&1 || true
-        systemctl restart "${probe_svc}"
-    else
-        if [ -x /sbin/supervise-daemon ] || command_exists supervise-daemon; then
-            cat > "/etc/init.d/${probe_svc}" << EOF
-#!/sbin/openrc-run
-name="${probe_svc}"
-description="Komari Monitoring Agent"
-supervisor="supervise-daemon"
-respawn_delay=5
-respawn_max=0
-directory="${probe_dir}"
-command="${probe_runner}"
-output_log="${probe_log}"
-error_log="${probe_log}"
-
-depend() {
-    need net
-    after firewall
-}
-EOF
-        else
-            cat > "/etc/init.d/${probe_svc}" << EOF
-#!/sbin/openrc-run
-name="${probe_svc}"
-description="Komari Monitoring Agent"
-directory="${probe_dir}"
-command="${probe_runner}"
-command_background=true
-pidfile="/run/${probe_svc}.pid"
-output_log="${probe_log}"
-error_log="${probe_log}"
-
-depend() {
-    need net
-    after firewall
-}
-EOF
-        fi
-        chmod +x "/etc/init.d/${probe_svc}"
-        rc-update add "${probe_svc}" default >/dev/null 2>&1 || true
-        rc-service "${probe_svc}" stop >/dev/null 2>&1 || true
-        rc-service "${probe_svc}" zap >/dev/null 2>&1 || true
-        kill_service_residual "${probe_svc}"
-        rc-service "${probe_svc}" start >/dev/null 2>&1
-    fi
-
-    probe_save_conf_key "PROBE_STOPPED" "0"
-    record_service_pid "${probe_svc}" >/dev/null 2>&1 || true
-    sleep 1
-
-    if is_process_alive "${probe_bin}" "${probe_svc}"; then
-        [ "$silent_ok" -ne 1 ] && green "Komari 被控探针已启动运行！(上报面板: ${PROBE_ENDPOINT} | WebSSH禁用: ${PROBE_DISABLE_WEB_SSH} | 自动更新禁用: ${PROBE_DISABLE_AUTO_UPDATE})"
-        return 0
-    else
-        red "Komari 被控探针启动后未检测到存活进程，最近错误日志如下:"
-        probe_show_logs 12
-        return 1
-    fi
-}
-
-# 一键全自动安装: 主控面板 + 自动登录建节点拿 Token + 启动本机被控探针 (前后端一体，零手动复制)
-probe_all_in_one_install() {
-    local interactive="${1:-1}"
-    local cli_port="${2:-}"
-
-    clear
-    purple "=== 一键安装 Komari 探针 (主控面板 + 本机被控端全自动联动) ==="
-    yellow "提示: 全程所有项均已提供推荐默认值，直接一路回车即可完成安装并自动上线！"
-
-    # 1. 先安装并启动主控面板 (静默不提前打印总结卡片)
-    probe_server_install "$interactive" "$cli_port" 1 || return 1
-
-    local port admin_u admin_p local_ep node_name dis_ssh dis_upd
-    port=$(probe_server_get_port)
-    admin_u=$(probe_server_get_conf_val "PROBE_ADMIN_USER" "admin")
-    admin_p=$(probe_server_get_conf_val "PROBE_ADMIN_PASS" "")
-    local_ep="http://127.0.0.1:${port}"
-    node_name="${ENV_PROBE_NODE_NAME:-$(probe_default_node_name)}"
-    dis_ssh=$(probe_norm_bool "${ENV_PROBE_DISABLE_WEB_SSH:-true}")
-    dis_upd=$(probe_norm_bool "${ENV_PROBE_DISABLE_AUTO_UPDATE:-true}")
-
-    if [ "$interactive" -eq 1 ]; then
-        echo ""
-        green "=== 配置本机被控探针 (直接回车采用推荐默认) ==="
-        local in_node="" in_ssh="" in_upd=""
-        reading "5) 本机节点显示名称 (直接回车默认 ${node_name}): " in_node
-        [ -n "$in_node" ] && node_name="$in_node"
-
-        reading "6) 是否禁用 WebSSH 与远程命令执行 RCE? (y/n，回车默认 y 推荐): " in_ssh
-        [ -n "$in_ssh" ] && dis_ssh=$(probe_norm_bool "$in_ssh")
-
-        reading "7) 是否禁用探针静默自动更新? (y/n，回车默认 y 推荐): " in_upd
-        [ -n "$in_upd" ] && dis_upd=$(probe_norm_bool "$in_upd")
-    fi
-
-    # 2. 自动调用本机主控 API 登录并创建本机节点，直接拿到真实 Token
-    yellow "\n正在自动连接本机主控面板 (${local_ep}) 创建节点并获取 Token..."
-    local auto_token="" pair_rc=0
-    probe_api_auto_pair_local "$local_ep" "$admin_u" "$admin_p" "$node_name" || pair_rc=$?
-    auto_token="${PROBE_API_TOKEN:-}"
-    admin_u="${PROBE_PAIRED_USER:-$admin_u}"
-    admin_p="${PROBE_PAIRED_PASS:-$admin_p}"
-
-    # 若自动配对失败，明确打印真实错误原因与主控初始化日志，并提供精准交互兜底
-    if [ -z "$auto_token" ] && [ "$interactive" -eq 1 ]; then
-        echo ""
-        red "[自动配对失败诊断] ${PROBE_API_ERR:-未知原因 (退出码: ${pair_rc})}"
-        local diag_logs=""
-        diag_logs=$(probe_server_get_clean_logs 40 | grep -iE 'user|pass|admin|account|error|listen|fail' | tail -n 6 || true)
-        if [ -n "$diag_logs" ]; then
-            yellow "[主控相关日志片段]:"
-            printf '%s\n' "$diag_logs" | while IFS= read -r dline; do
-                echo -e "  ${dline}"
-            done
-        fi
-        echo ""
-
-        local def_fb="1"
-        [ "$pair_rc" -eq 2 ] && def_fb="2"
-        green "  1. 重新输入主控管理员账号密码重试自动配对 (若遇 429 限流会自动重启主控清除)"
-        green "  2. 直接粘贴已有节点 Token 完成接入"
-        green "  3. 仅保留已启动的主控面板，稍后再接探针"
-        local fb_choice=""
-        reading "请选择处理方式 (1-3，回车默认 ${def_fb}): " fb_choice
-        case "${fb_choice:-$def_fb}" in
-            1)
-                if printf '%s' "${PROBE_API_ERR:-}" | grep -q 'HTTP 429'; then
-                    yellow "检测到主控触发登录限流 (HTTP 429)，正在重启主控清除限流状态..."
-                    probe_server_restart >/dev/null 2>&1 || true
-                    probe_server_wait_ready "$port" || sleep 2
-                fi
-                local retry_u="" retry_p=""
-                reading "请输入当前主控管理员账号 (回车默认 ${admin_u}): " retry_u
-                [ -n "$retry_u" ] && admin_u="$retry_u"
-                reading "请输入当前主控管理员密码 (回车沿用当前密码): " retry_p
-                [ -n "$retry_p" ] && admin_p="$retry_p"
-                if [ -n "$admin_p" ]; then
-                    if probe_api_create_node_token "$local_ep" "$admin_u" "$admin_p" "$node_name"; then
-                        auto_token="${PROBE_API_TOKEN:-}"
-                        probe_server_save_conf_key "PROBE_ADMIN_USER" "$admin_u"
-                        probe_server_save_conf_key "PROBE_ADMIN_PASS" "$admin_p"
-                    else
-                        red "重试仍失败: ${PROBE_API_ERR:-请核对账号密码}"
-                        yellow "提示: 主控已正常运行，可打开网页核对账号/复制 Token 后进菜单 14 选 [3] 接入。"
-                        probe_show_access_summary "server"
-                        return 1
-                    fi
-                fi
-                ;;
-            2)
-                reading "请粘贴节点 Token: " auto_token
-                ;;
-            *)
-                probe_show_access_summary "server"
-                return 0
-                ;;
-        esac
-    fi
-
-    if [ -z "$auto_token" ]; then
-        red "[自动配对未完成] ${PROBE_API_ERR:-未能自动获取节点 Token}"
-        yellow "主控面板已启动成功，请打开网页添加节点后执行 sb --probe-on。"
-        probe_show_access_summary "server"
-        return 1
-    fi
-
-    green "已自动创建节点 [${node_name}] 并取得真实 Token ($(probe_mask_secret "$auto_token"))！"
-
-    # 3. 下载并启动本机被控探针 Agent
-    probe_download_binary 0 || return 1
-    local adk_flag
-    adk_flag=$(probe_detect_adk_flag "$probe_bin")
-    rm -f "${probe_dir}/auto-discovery.json" "${probe_dir}/agent-config.json" 2>/dev/null || true
-
-    PROBE_ENDPOINT="$local_ep"
-    PROBE_TOKEN="$auto_token"
-    PROBE_AUTO_DISCOVERY_KEY=""
-    PROBE_DISABLE_WEB_SSH="$dis_ssh"
-    PROBE_DISABLE_AUTO_UPDATE="$dis_upd"
-    PROBE_IGNORE_UNSAFE_CERT="false"
-    PROBE_ADK_FLAG="$adk_flag"
-
-    probe_write_conf_all "$local_ep" "$auto_token" "" "$dis_ssh" "$dis_upd" "false" "$adk_flag" "0" || return 1
-    probe_clear_legacy_meta
-
-    probe_register_and_start_service 1 || return 1
-    probe_show_access_summary "all" "$node_name"
-    return 0
-}
-
-probe_install() {
-    local interactive="${1:-0}"
-    local force_update="${2:-0}"
-
-    local prev_ep="" prev_adk=""
-    if [ -r "$probe_conf" ]; then
-        prev_ep=$(PROBE_ENDPOINT=""; . "$probe_conf" 2>/dev/null; printf '%s' "${PROBE_ENDPOINT:-}")
-        prev_adk=$(PROBE_AUTO_DISCOVERY_KEY=""; . "$probe_conf" 2>/dev/null; printf '%s' "${PROBE_AUTO_DISCOVERY_KEY:-}")
-    fi
-
-    probe_resolve_vars
-
-    local ep="${PROBE_ENDPOINT}"
-    local tk="${PROBE_TOKEN}"
-    local adk="${PROBE_AUTO_DISCOVERY_KEY}"
-    local dis_ssh="${PROBE_DISABLE_WEB_SSH}"
-    local dis_upd="${PROBE_DISABLE_AUTO_UPDATE}"
-    local ign_cert="${PROBE_IGNORE_UNSAFE_CERT}"
-
-    # 若本机已安装 Komari 主控面板，自动预填本地回环直连地址
-    local local_ep="" has_local_server=0
-    if [ -x "$probe_server_bin" ] || [ -r "$probe_server_conf" ]; then
-        has_local_server=1
-        local_ep="http://127.0.0.1:$(probe_server_get_port)"
-        if [ -z "$ep" ] || [[ "$ep" == *"example.com"* ]]; then
-            ep="$local_ep"
-        fi
-    fi
-
-    # 若命令行非交互传入参数缺失，且当前为终端交互环境，自动转为交互式补全
-    if [ "$interactive" -ne 1 ] && { [ -z "$ep" ] || { [ -z "$tk" ] && [ -z "$adk" ]; }; }; then
-        if [ -t 0 ]; then
-            interactive=1
-        fi
-    fi
-
-    if [ "$interactive" -eq 1 ]; then
-        echo ""
-        green "=== 单独配置 Komari 被控探针 (Agent) ==="
-        local in_ep="" auth_mode="" in_tk="" in_adk="" in_ssh="" in_upd="" in_cert=""
-
-        if [ -n "$ep" ]; then
-            if [ "$has_local_server" -eq 1 ] && [ "$ep" = "$local_ep" ]; then
-                skyblue "提示: 检测到本机已安装主控面板，直接回车即可本地直连 ${local_ep}"
-            fi
-            reading "1) 主控面板地址 (直接回车默认 ${ep}): " in_ep
-            [ -n "$in_ep" ] && ep="$in_ep"
-        else
-            local guess_ip=""
-            guess_ip=$(detect_ipv4)
-            [ -n "$guess_ip" ] && skyblue "提示: 面板地址格式参考 http://${guess_ip}:25774 或 https://你的主控域名"
-            reading "1) 请输入远程主控面板地址 (如 http://主控IP:25774 或 https://你的域名): " in_ep
-            ep="$in_ep"
-        fi
-
-        ep=$(printf '%s' "$ep" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s|/*$||')
-        if [[ ! "$ep" =~ ^https?://[^[:space:]]+$ ]]; then
-            red "错误: 面板地址格式无效，必须以 http:// 或 https:// 开头！"
-            return 1
-        fi
-        if [[ "$ep" == *"example.com"* ]]; then
-            red "错误: 请填写真实的主控面板 IP:端口 或真实域名，不要填写示例占位域名！"
-            return 1
-        fi
-
-        # 若对接的是正在运行的本机主控，且尚未有 Token，支持一键自动生成免复制
-        if [ "$has_local_server" -eq 1 ] && [ "$ep" = "$local_ep" ] && [ "$(check_service_raw "$probe_server_svc")" == "running" ]; then
-            echo ""
-            green "2) 请选择认证方式:"
-            green "   1. 自动向本机主控申请新节点 Token (免手动复制)  [推荐]"
-            green "   2. 手动输入单机专属 Token"
-            green "   3. 使用自动发现密钥 AutoDiscoveryKey"
-            local def_local_auth="1"
-            [ -n "$tk" ] && def_local_auth="2"
-            reading "请输入选择 (1-3，回车默认 ${def_local_auth}): " auth_mode
-            auth_mode="${auth_mode:-$def_local_auth}"
-            if [ "$auth_mode" == "1" ]; then
-                local lu lp ln
-                lu=$(probe_server_get_conf_val "PROBE_ADMIN_USER" "admin")
-                lp=$(probe_server_get_conf_val "PROBE_ADMIN_PASS" "")
-                ln=$(probe_default_node_name)
-                local in_ln=""
-                reading "请输入本机节点名称 (回车默认 ${ln}): " in_ln
-                [ -n "$in_ln" ] && ln="$in_ln"
-                if probe_api_auto_pair_local "$local_ep" "$lu" "$lp" "$ln"; then
-                    tk="${PROBE_API_TOKEN:-}"
-                    adk=""
-                    green "已自动获取本机节点 Token ($(probe_mask_secret "$tk"))！"
-                else
-                    red "[自动申请 Token 失败] ${PROBE_API_ERR:-请检查本机主控状态或账号密码}"
-                    yellow "请切换为手动粘贴节点 Token："
-                    reading "请输入节点 Token: " in_tk
-                    tk="$in_tk"
-                    adk=""
-                fi
-            elif [ "$auth_mode" == "3" ]; then
-                if [ -n "$adk" ]; then
-                    reading "请输入 AutoDiscoveryKey (回车保留当前 $(probe_mask_secret "$adk")): " in_adk
-                    [ -n "$in_adk" ] && adk="$in_adk"
-                else
-                    reading "请输入 AutoDiscoveryKey: " in_adk
-                    adk="$in_adk"
-                fi
-                tk=""
-            else
-                if [ -n "$tk" ]; then
-                    reading "请输入节点 Token (回车保留当前 $(probe_mask_secret "$tk")): " in_tk
-                    [ -n "$in_tk" ] && tk="$in_tk"
-                else
-                    reading "请输入节点 Token: " in_tk
-                    tk="$in_tk"
-                fi
-                adk=""
-            fi
-        else
-            echo ""
-            green "2) 请选择认证方式:"
-            green "   1. 单机专属 Token            (在 Komari 后台新建节点后复制)"
-            green "   2. 自动发现密钥 AutoDiscovery (批量建节点推荐，所有机器共用同一个密钥)"
-            local def_auth="1"
-            [ -z "$tk" ] && [ -n "$adk" ] && def_auth="2"
-            reading "请输入选择 (1-2，回车默认 ${def_auth}): " auth_mode
-            auth_mode="${auth_mode:-$def_auth}"
-
-            if [ "$auth_mode" == "2" ]; then
-                if [ -n "$adk" ]; then
-                    reading "请输入 AutoDiscoveryKey (回车保留当前 $(probe_mask_secret "$adk")): " in_adk
-                    [ -n "$in_adk" ] && adk="$in_adk"
-                else
-                    reading "请输入 AutoDiscoveryKey: " in_adk
-                    adk="$in_adk"
-                fi
-                tk=""
-            else
-                if [ -n "$tk" ]; then
-                    reading "请输入节点 Token (回车保留当前 $(probe_mask_secret "$tk")): " in_tk
-                    [ -n "$in_tk" ] && tk="$in_tk"
-                else
-                    reading "请输入节点 Token: " in_tk
-                    tk="$in_tk"
-                fi
-                adk=""
-            fi
-        fi
-
-        echo ""
-        yellow "安全加固选项 (强烈建议保持默认，防止面板端反控宿主机):"
-        reading "3) 是否禁用 WebSSH 与远程命令执行 RCE? (y/n，回车默认 $([ "$dis_ssh" = "true" ] && echo y || echo n)): " in_ssh
-        [ -n "$in_ssh" ] && dis_ssh=$(probe_norm_bool "$in_ssh")
-
-        reading "4) 是否禁用探针静默自动更新? (y/n，回车默认 $([ "$dis_upd" = "true" ] && echo y || echo n)): " in_upd
-        [ -n "$in_upd" ] && dis_upd=$(probe_norm_bool "$in_upd")
-
-        # 若为 https://纯IP 形式则智能提示默认忽略自签证书
-        local rec_ign="$ign_cert"
-        if [[ "$ep" =~ ^https://([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|\[[0-9a-fA-F:]+\]) ]]; then
-            rec_ign="true"
-        fi
-        reading "5) 面板若使用自签 HTTPS 证书，是否忽略证书校验? (y/n，回车默认 $([ "$rec_ign" = "true" ] && echo y || echo n)): " in_cert
-        if [ -n "$in_cert" ]; then
-            ign_cert=$(probe_norm_bool "$in_cert")
-        else
-            ign_cert="$rec_ign"
-        fi
-    else
-        ep=$(printf '%s' "$ep" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s|/*$||')
-    fi
-
-    if [[ ! "$ep" =~ ^https?://[^[:space:]]+$ ]]; then
-        red "错误: 未提供有效的主控面板地址 (PROBE_ENDPOINT，需以 http:// 或 https:// 开头)。"
-        yellow "示例: PROBE_ENDPOINT='http://127.0.0.1:25774' PROBE_TOKEN='你的Token' sb --probe-on"
-        return 1
-    fi
-
-    if [ -z "$tk" ] && [ -z "$adk" ]; then
-        red "错误: PROBE_TOKEN 和 PROBE_AUTO_DISCOVERY_KEY 至少需要填写一个。"
-        yellow "示例: PROBE_ENDPOINT='http://127.0.0.1:25774' PROBE_AUTO_DISCOVERY_KEY='你的密钥' sb --probe-on"
-        return 1
-    fi
-
-    probe_download_binary "$force_update" || return 1
-
-    local adk_flag
-    adk_flag=$(probe_detect_adk_flag "$probe_bin")
-
-    # 切换为 Token 模式，或更换了面板地址 / 自动发现密钥时，清理旧自动发现缓存
-    if [ -n "$tk" ] || [ "$ep" != "$prev_ep" ] || [ "$adk" != "$prev_adk" ]; then
-        rm -f "${probe_dir}/auto-discovery.json" 2>/dev/null || true
-    fi
-
-    PROBE_ENDPOINT="$ep"
-    PROBE_TOKEN="$tk"
-    PROBE_AUTO_DISCOVERY_KEY="$adk"
-    PROBE_DISABLE_WEB_SSH="$dis_ssh"
-    PROBE_DISABLE_AUTO_UPDATE="$dis_upd"
-    PROBE_IGNORE_UNSAFE_CERT="$ign_cert"
-    PROBE_ADK_FLAG="$adk_flag"
-
-    probe_write_conf_all "$ep" "$tk" "$adk" "$dis_ssh" "$dis_upd" "$ign_cert" "$adk_flag" "0" || return 1
-    rm -f "${probe_dir}/agent-config.json" 2>/dev/null || true
-    probe_clear_legacy_meta
-
-    probe_register_and_start_service 0
-}
-
-probe_update() {
-    if [ ! -x "$probe_bin" ] && ! is_service_registered "$probe_svc"; then
-        yellow "Komari 被控探针尚未安装，请先安装被控探针。"
-        return 1
-    fi
-
-    local was_running=0
-    [ "$(check_service_raw "$probe_svc")" == "running" ] && was_running=1
-
-    probe_download_binary 1 || return 1
-
-    local adk_flag
-    adk_flag=$(probe_detect_adk_flag "$probe_bin")
-    [ -f "$probe_conf" ] && probe_save_conf_key "PROBE_ADK_FLAG" "$adk_flag"
-    probe_write_runner
-
-    if [ "$was_running" -eq 1 ]; then
-        if manage_service "${probe_svc}" "restart"; then
-            sleep 1
-            if is_process_alive "${probe_bin}" "${probe_svc}"; then
-                green "Komari 被控探针已更新至官方最新版并重新启动！"
-                return 0
-            fi
-        fi
-        red "Komari 被控探针更新完成，但重启失败，最近日志如下:"
-        probe_show_logs 12
-        return 1
-    else
-        green "Komari 被控探针二进制已更新至官方最新版 (当前保持已停止状态)。"
-        return 0
-    fi
-}
-
-probe_start() {
-    if [ ! -x "$probe_bin" ] || [ ! -f "$probe_conf" ] || ! is_service_registered "$probe_svc"; then
-        yellow "Komari 被控探针尚未完成安装或配置，请先选择 [1. 一键安装] 或 [3. 仅安装被控探针]。"
-        return 1
-    fi
-    probe_write_runner
-    case "$(get_init_system)" in
-        systemd) systemctl enable "${probe_svc}" >/dev/null 2>&1 || true ;;
-        openrc)  rc-update add "${probe_svc}" default >/dev/null 2>&1 || true ;;
-    esac
-    probe_save_conf_key "PROBE_STOPPED" "0"
-    if manage_service "${probe_svc}" "start"; then
-        sleep 1
-        if is_process_alive "${probe_bin}" "${probe_svc}"; then
-            green "Komari 被控探针已启动并恢复开机自启！"
-            return 0
-        fi
-    fi
-    red "Komari 被控探针启动失败，最近日志如下:"
-    probe_show_logs 12
-    return 1
-}
-
-probe_stop() {
-    if [ ! -x "$probe_bin" ] && [ ! -f "$probe_conf" ] && ! is_service_registered "$probe_svc"; then
-        yellow "Komari 被控探针尚未安装，无需停止。"
-        return 0
-    fi
-    [ -f "$probe_conf" ] && probe_save_conf_key "PROBE_STOPPED" "1"
-    manage_service "${probe_svc}" "stop" >/dev/null 2>&1 || true
-    case "$(get_init_system)" in
-        systemd) systemctl disable "${probe_svc}" >/dev/null 2>&1 || true ;;
-        openrc)  rc-update del "${probe_svc}" default >/dev/null 2>&1 || true ;;
-    esac
-    yellow "Komari 被控探针已停止并取消开机自启 (配置文件与程序已保留，看门狗不会自动拉起)。"
-}
-
-probe_restart() {
-    if [ ! -x "$probe_bin" ] || [ ! -f "$probe_conf" ] || ! is_service_registered "$probe_svc"; then
-        yellow "Komari 被控探针尚未安装！"
-        return 1
-    fi
-    probe_write_runner
-    probe_save_conf_key "PROBE_STOPPED" "0"
-    if manage_service "${probe_svc}" "restart"; then
-        sleep 1
-        if is_process_alive "${probe_bin}" "${probe_svc}"; then
-            green "Komari 被控探针已重启！"
-            return 0
-        fi
-    fi
-    red "Komari 被控探针重启失败，最近日志如下:"
-    probe_show_logs 12
-    return 1
-}
-
-probe_uninstall() {
-    yellow "正在卸载 Komari 被控探针 (不影响 sing-box 与主控面板)..."
-    clear_service_pid "${probe_svc}"
-    case "$(get_init_system)" in
-        systemd)
-            systemctl stop "${probe_svc}" >/dev/null 2>&1 || true
-            systemctl disable "${probe_svc}" >/dev/null 2>&1 || true
-            rm -f "/etc/systemd/system/${probe_svc}.service"
-            systemctl daemon-reload >/dev/null 2>&1 || true
-            ;;
-        openrc)
-            rc-service "${probe_svc}" stop >/dev/null 2>&1 || true
-            rc-service "${probe_svc}" zap >/dev/null 2>&1 || true
-            rc-update del "${probe_svc}" default >/dev/null 2>&1 || true
-            rm -f "/etc/init.d/${probe_svc}"
-            ;;
-    esac
-
-    kill_service_residual "${probe_svc}"
-    rm -f "$probe_bin" "${probe_bin}".tmp.* \
-          "$probe_conf" "${probe_conf}".tmp.* \
-          "$probe_runner" "${probe_runner}".tmp.* \
-          "${probe_dir}/agent-config.json" "${probe_dir}/auto-discovery.json" \
-          "${probe_dir}/net_static.json" "${probe_dir}/.agent_last_pid" \
-          "${work_dir}/.probe_last_pid" "$probe_log" "/run/${probe_svc}.pid" 2>/dev/null || true
-    rmdir "$probe_dir" 2>/dev/null || true
-    probe_clear_legacy_meta
-    green "Komari 被控探针已彻底卸载并清理残余文件 (sing-box 与主控面板未受影响)！"
-}
-
-probe_uninstall_all() {
-    probe_uninstall
-    probe_server_uninstall 1
-    green "Komari 主控面板与被控探针已全部彻底卸载 (sing-box 节点服务未受影响)！"
-}
-
-probe_toggle_security() {
-    if [ ! -f "$probe_conf" ]; then
-        yellow "Komari 被控探针尚未安装，请先安装配置！"
-        return 1
-    fi
-    probe_resolve_vars
-    if [ -z "$PROBE_ENDPOINT" ] || { [ -z "$PROBE_TOKEN" ] && [ -z "$PROBE_AUTO_DISCOVERY_KEY" ]; }; then
-        red "探针配置不完整，请直接重新配置被控探针。"
-        return 1
-    fi
-
-    echo ""
-    green "=== 切换 Komari 被控探针安全策略 ==="
-    echo -e "  1. 禁用 WebSSH / 远程命令执行 : ${skyblue}${PROBE_DISABLE_WEB_SSH}${re}"
-    echo -e "  2. 禁用静默自动更新           : ${skyblue}${PROBE_DISABLE_AUTO_UPDATE}${re}"
-    echo -e "  3. 忽略不安全自签证书         : ${skyblue}${PROBE_IGNORE_UNSAFE_CERT}${re}"
-    echo ""
-    reading "请输入要切换开关的编号 (1-3，回车默认 0 返回): " sec_opt
-    case "$sec_opt" in
-        1)
-            [ "$PROBE_DISABLE_WEB_SSH" = "true" ] && PROBE_DISABLE_WEB_SSH="false" || PROBE_DISABLE_WEB_SSH="true"
-            ;;
-        2)
-            [ "$PROBE_DISABLE_AUTO_UPDATE" = "true" ] && PROBE_DISABLE_AUTO_UPDATE="false" || PROBE_DISABLE_AUTO_UPDATE="true"
-            ;;
-        3)
-            [ "$PROBE_IGNORE_UNSAFE_CERT" = "true" ] && PROBE_IGNORE_UNSAFE_CERT="false" || PROBE_IGNORE_UNSAFE_CERT="true"
-            ;;
-        0|"") need_pause=false; return 0 ;;
-        *) red "无效的选项！"; return 1 ;;
-    esac
-
-    probe_save_conf_key "PROBE_DISABLE_WEB_SSH" "$PROBE_DISABLE_WEB_SSH"
-    probe_save_conf_key "PROBE_DISABLE_AUTO_UPDATE" "$PROBE_DISABLE_AUTO_UPDATE"
-    probe_save_conf_key "PROBE_IGNORE_UNSAFE_CERT" "$PROBE_IGNORE_UNSAFE_CERT"
-
-    if [ "$(check_service_raw "$probe_svc")" == "running" ]; then
-        probe_restart
-    else
-        green "安全策略已更新并写入 ${probe_conf} (启动探针后生效)。"
-    fi
-}
-
-probe_show_logs() {
-    local lines_n="${1:-30}"
-    echo ""
-    green "=== Komari 被控探针最近运行日志 ==="
-    if [ "$(get_init_system)" == "systemd" ] && command_exists journalctl; then
-        journalctl -u "${probe_svc}" -n "$lines_n" --no-pager 2>/dev/null || yellow "暂无 systemd 日志。"
-    elif [ -s "$probe_log" ]; then
-        tail -n "$lines_n" "$probe_log"
-    else
-        yellow "暂无探针运行日志。"
-    fi
-}
-
-manage_probe_menu() {
-    probe_resolve_vars
-    local srv_port="未配置" srv_listen=""
-    if [ -r "$probe_server_conf" ]; then
-        srv_port=$(probe_server_get_port)
-        srv_listen=$(probe_server_get_conf_val "PROBE_SERVER_LISTEN" "0.0.0.0")
-    fi
-
-    clear; echo ""
-    green "=== Komari 探针管理中心 (一键前后端一体 + 分离安装 | 独立开关) ==="
-    echo ""
-    echo -e " [主控面板] 状态: $(check_probe_server)  |  监听: ${skyblue}${srv_listen:+${srv_listen}:}${srv_port}${re}"
-    echo -e " [被控探针] 状态: $(check_probe)  |  上报地址: ${skyblue}${PROBE_ENDPOINT:-未配置}${re}"
-    if [ -n "$PROBE_TOKEN" ]; then
-        echo -e "            认证: ${skyblue}单机 Token ($(probe_mask_secret "$PROBE_TOKEN"))${re}  |  WebSSH禁用=${skyblue}${PROBE_DISABLE_WEB_SSH}${re}  自动更新禁用=${skyblue}${PROBE_DISABLE_AUTO_UPDATE}${re}  忽略自签=${skyblue}${PROBE_IGNORE_UNSAFE_CERT}${re}"
-    elif [ -n "$PROBE_AUTO_DISCOVERY_KEY" ]; then
-        echo -e "            认证: ${skyblue}自动发现密钥 ($(probe_mask_secret "$PROBE_AUTO_DISCOVERY_KEY"))${re}  |  WebSSH禁用=${skyblue}${PROBE_DISABLE_WEB_SSH}${re}  自动更新禁用=${skyblue}${PROBE_DISABLE_AUTO_UPDATE}${re}  忽略自签=${skyblue}${PROBE_IGNORE_UNSAFE_CERT}${re}"
-    else
-        echo -e "            认证: ${yellow}未配置${re}  |  WebSSH禁用=${skyblue}${PROBE_DISABLE_WEB_SSH}${re}  自动更新禁用=${skyblue}${PROBE_DISABLE_AUTO_UPDATE}${re}  忽略自签=${skyblue}${PROBE_IGNORE_UNSAFE_CERT}${re}"
-    fi
-    echo ""
-    purple "--- 安装部署 (直接回车均使用推荐默认值) ---"
-    green  " 1. 一键安装 Komari 探针 (主控面板 + 本机被控端全自动配对上线)  [推荐]"
-    skyblue " 2. 分开安装 - 仅安装 / 配置 Komari 主控面板 (Server 网页端)"
-    skyblue " 3. 分开安装 - 仅安装 / 配置 Komari 被控探针 (Agent 对接已有主控)"
-    echo ""
-    purple "--- 运行管理与维护 ---"
-    green  " 4. 启动 / 停止 / 重启 (主控 / 被控 / 全部)"
-    purple " 5. 更新 Komari 组件至官方最新版 (主控 / 被控 / 全部)"
-    purple " 6. 切换被控探针安全策略 (禁用WebSSH / 禁用自动更新 / 忽略自签证书)"
-    skyblue " 7. 查看面板访问地址、管理员账号密码与运行日志"
-    skyblue "------------------------------------------------------------------"
-    red    " 8. 卸载 Komari (仅卸主控 / 仅卸被控 / 一键全卸，不动 sing-box)"
-    purple " 0. 返回主菜单"
-    skyblue "------------------------------------------------------------------"
-    reading "请输入选择 (0-8): " probe_choice
-    echo ""
-    case "$probe_choice" in
-        1) probe_all_in_one_install 1 ;;
-        2) probe_server_install 1 "" 0 ;;
-        3) probe_install 1 0 ;;
-        4)
-            green "  1. 全部启动   2. 全部停止   3. 全部重启"
-            skyblue "  4. 仅启动主控 5. 仅停止主控 6. 仅重启主控"
-            skyblue "  7. 仅启动被控 8. 仅停止被控 9. 仅重启被控   0. 返回"
-            reading "请选择操作 (0-9): " ctl_act
-            case "$ctl_act" in
-                1) probe_server_start; probe_start ;;
-                2) probe_stop; probe_server_stop ;;
-                3) probe_server_restart; probe_restart ;;
-                4) probe_server_start ;;
-                5) probe_server_stop ;;
-                6) probe_server_restart ;;
-                7) probe_start ;;
-                8) probe_stop ;;
-                9) probe_restart ;;
-                0|"") need_pause=false; return ;;
-                *) red "无效的选项！" ;;
-            esac
-            ;;
-        5)
-            green "  1. 全部更新 (主控+被控)   2. 仅更新主控面板   3. 仅更新被控探针   0. 返回"
-            reading "请选择操作 (0-3，回车默认 1): " upd_act
-            case "${upd_act:-1}" in
-                1)
-                    [ -x "$probe_server_bin" ] && probe_server_update
-                    [ -x "$probe_bin" ] && probe_update
-                    [ ! -x "$probe_server_bin" ] && [ ! -x "$probe_bin" ] && yellow "当前尚未安装任何 Komari 组件。"
-                    ;;
-                2) probe_server_update ;;
-                3) probe_update ;;
-                0) need_pause=false; return ;;
-                *) red "无效的选项！" ;;
-            esac
-            ;;
-        6) probe_toggle_security ;;
-        7)
-            green "  1. 查看主控网页地址与账号密码   2. 查看主控运行日志   3. 查看被控探针日志   0. 返回"
-            reading "请选择 (0-3，回车默认 1): " info_act
-            case "${info_act:-1}" in
-                1)
-                    if [ -r "$probe_server_conf" ] || [ -x "$probe_server_bin" ]; then
-                        probe_show_access_summary "server"
-                    else
-                        yellow "本机未安装 Komari 主控面板。"
-                    fi
-                    ;;
-                2) probe_server_show_logs 35 ;;
-                3) probe_show_logs 35 ;;
-                0) need_pause=false; return ;;
-                *) red "无效的选项！" ;;
-            esac
-            ;;
-        8)
-            red "  1. 一键彻底卸载 Komari 全部组件 (主控+数据+被控，不动 sing-box)"
-            yellow "  2. 仅卸载 Komari 主控面板 (保留被控探针)"
-            yellow "  3. 仅卸载 Komari 被控探针 (保留主控面板)"
-            purple "  0. 返回"
-            reading "请选择卸载范围 (0-3，回车默认 0 取消): " rm_opt
-            case "${rm_opt:-0}" in
-                1)
-                    reading "确定要彻底卸载 Komari 主控面板、历史数据及被控探针吗? (y/n，回车默认 n 取消): " rm_all_yn
-                    if [[ "$rm_all_yn" =~ ^[yY]$ ]]; then
-                        probe_uninstall_all
-                    else
-                        purple "已取消卸载操作。"
-                    fi
-                    ;;
-                2)
-                    reading "确定要卸载 Komari 主控面板吗? (y/n，回车默认 n 取消): " rm_srv_yn
-                    if [[ "$rm_srv_yn" =~ ^[yY]$ ]]; then
-                        local rm_data=1
-                        if [ -d "$probe_server_data" ]; then
-                            reading "是否同时删除历史监控数据库 (${probe_server_data})? (y/n，回车默认 y 删除): " rm_data_yn
-                            [[ "$rm_data_yn" =~ ^[nN]$ ]] && rm_data=0
-                        fi
-                        probe_server_uninstall "$rm_data"
-                    else
-                        purple "已取消卸载主控面板。"
-                    fi
-                    ;;
-                3)
-                    reading "确定要彻底卸载 Komari 被控探针吗? (y/n，回车默认 n 取消): " rm_ag_yn
-                    if [[ "$rm_ag_yn" =~ ^[yY]$ ]]; then
-                        probe_uninstall
-                    else
-                        purple "已取消卸载被控探针。"
-                    fi
-                    ;;
-                0) need_pause=false; return ;;
-                *) red "无效的选项！" ;;
-            esac
-            ;;
-        0) need_pause=false; return ;;
-        *) red "无效的选项！" ;;
-    esac
-}
-
 menu() {
     singbox_status=$(check_singbox 2>/dev/null)
     argo_status=$(check_argo 2>/dev/null)
     bbr_status=$(check_bbr_status 2>/dev/null)
     wd_status=$(check_watchdog_status 2>/dev/null)
     dns_status=$(check_dns_status 2>/dev/null)
-    probe_srv_status=$(check_probe_server 2>/dev/null)
-    probe_status=$(check_probe 2>/dev/null)
 
     clear; echo ""
     purple "=== sing-box 64M极简管理面板 (快捷键: sb) ==="
@@ -5858,7 +3727,6 @@ menu() {
     purple "sing-box: ${singbox_status}  |  Argo: ${argo_status}"
     purple "BBR: ${bbr_status}  |  自动守护: ${wd_status}"
     purple "DNS: ${dns_status}"
-    purple "Komari主控: ${probe_srv_status}  |  Komari被控: ${probe_status}"
     echo "=========================================================="
     green "1. 安装 / 重装 sing-box (自动开BBR + 指定协议/端口 + 设v4/v6/双栈)"
     red   "2. 彻底卸载 sing-box 并恢复初始状态"
@@ -5875,7 +3743,6 @@ menu() {
     green "11. 断联自动重启守护管理 (秒级自启 + 64M防OOM优化)"
     green "12. DNS 加密管理 (开启 DoH 防劫持 / 恢复系统默认 DNS)"
     green "13. 节点连通性自检与服务器测速 (含合规扫描 + 单线程测速)"
-    green "14. Komari 探针管理 (一键前后端一体自动上线 + 分离安装/卸载)"
     echo "=========================================================="
     red   "0. 退出脚本"
     echo "=========================================================="
@@ -5891,11 +3758,7 @@ case "$1" in
         exit 0
         ;;
     -u | --uninstall)
-        if [ "${2:-}" == "--with-probe" ] || [ "${2:-}" == "--all" ]; then
-            perform_full_uninstall 1
-        else
-            perform_full_uninstall 0
-        fi
+        perform_full_uninstall
         exit 0
         ;;
     -r | --restart)
@@ -5940,62 +3803,6 @@ case "$1" in
         run_speedtest
         exit 0
         ;;
-    --probe-all-on)
-        probe_all_in_one_install 0 "${2:-}"
-        exit $?
-        ;;
-    --probe-server-on)
-        probe_server_install 0 "${2:-}" 0
-        exit $?
-        ;;
-    --probe-server-off)
-        probe_server_stop
-        exit 0
-        ;;
-    --probe-server-update)
-        probe_server_update
-        exit $?
-        ;;
-    --probe-server-status)
-        st=$(check_service_raw "${probe_server_svc}")
-        rc=$?
-        echo "$st"
-        exit "$rc"
-        ;;
-    --probe-server-uninstall)
-        if [ "${2:-}" == "--keep-data" ]; then
-            probe_server_uninstall 0
-        else
-            probe_server_uninstall 1
-        fi
-        exit 0
-        ;;
-    --probe-on)
-        probe_install 0 0
-        exit $?
-        ;;
-    --probe-update)
-        probe_update
-        exit $?
-        ;;
-    --probe-off)
-        probe_stop
-        exit 0
-        ;;
-    --probe-uninstall)
-        probe_uninstall
-        exit 0
-        ;;
-    --probe-uninstall-all)
-        probe_uninstall_all
-        exit 0
-        ;;
-    --probe-status)
-        st=$(check_service_raw "${probe_svc}")
-        rc=$?
-        echo "$st"
-        exit "$rc"
-        ;;
     -h | --help)
         echo ""
         green "快捷键用法: sb [参数]"
@@ -6010,26 +3817,14 @@ case "$1" in
         green "  sb --doh-on [IP]     开启加密 DoH (默认 8.8.8.8，自动匹配 Host/SNI)"
         green "  sb --doh-off         恢复系统默认 DNS (local)"
         green "  sb -r                重启服务、刷新 Argo 临时域名并输出 Base64"
-        green "  sb --probe-all-on [端口]         一键安装 Komari 主控+被控并自动配对上线 (默认 25774)"
-        green "  sb --probe-server-on [端口]      仅安装/启动 Komari 主控面板 (默认 25774)"
-        green "  sb --probe-server-off            独立停止 Komari 主控面板"
-        green "  sb --probe-server-update         更新 Komari 主控面板至官方最新版"
-        green "  sb --probe-server-status         查看 Komari 主控面板运行状态"
-        green "  sb --probe-server-uninstall      独立卸载 Komari 主控面板 (加 --keep-data 保留数据)"
-        green "  sb --probe-on                    仅开启/安装 Komari 被控探针 (支持环境变量传参)"
-        green "  sb --probe-off                   独立停止 Komari 被控探针"
-        green "  sb --probe-update                更新 Komari 被控探针至官方最新版"
-        green "  sb --probe-status                查看 Komari 被控探针运行状态"
-        green "  sb --probe-uninstall             独立卸载 Komari 被控探针 (不动主控与 sing-box)"
-        green "  sb --probe-uninstall-all         一键卸载 Komari 全部组件 (主控+被控，不动 sing-box)"
-        green "  sb -u [--with-probe]             彻底卸载 sing-box (追加 --with-probe 一并卸载 Komari)"
+        green "  sb -u                直接彻底卸载并恢复初始状态"
         echo ""
         exit 0
         ;;
     "")
         while true; do
             menu
-            reading "请输入选择 (0-14): " choice
+            reading "请输入选择 (0-13): " choice
             echo ""
             need_pause=true
             case "${choice}" in
@@ -6051,11 +3846,6 @@ case "$1" in
                     esac
                     enable_watchdog || true
                     ensure_sb_links
-                    if [ "$(printf '%s' "${ENABLE_PROBE}" | tr '[:upper:]' '[:lower:]')" = "all" ]; then
-                        probe_all_in_one_install 0 || yellow "提示: Komari 一键安装未完成，稍后可进菜单 14 单独执行。"
-                    elif [ "$(probe_norm_bool "${ENABLE_PROBE}")" = "true" ]; then
-                        probe_install 0 0 || yellow "提示: 探针自动开启未完成，稍后可进菜单 14 或执行 sb --probe-on 单独开启。"
-                    fi
                     sleep 2
                     get_info
                     ;;
@@ -6081,9 +3871,8 @@ case "$1" in
                 11) manage_watchdog_menu;    need_pause=true ;;
                 12) manage_dns_menu;         need_pause=true ;;
                 13) manage_test_speed_menu;  need_pause=true ;;
-                14) manage_probe_menu;       need_pause=true ;;
                 0)  exit 0 ;;
-                *)  red "无效的选项，请输入 0-14"; need_pause=true ;;
+                *)  red "无效的选项，请输入 0-13"; need_pause=true ;;
             esac
             [ "$need_pause" = true ] && read -n 1 -s -r -p $'\033[1;91m按任意键返回主菜单...\033[0m'
         done
