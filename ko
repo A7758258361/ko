@@ -4251,31 +4251,82 @@ probe_server_wait_ready() {
     return 1
 }
 
-# 从主控启动日志中提取默认随机生成的密码 (兜底兼容某些版本)
-probe_server_extract_log_password() {
-    local logs="" pw=""
+# 读取主控最近启动日志并剥离 ANSI 颜色转义符
+probe_server_get_clean_logs() {
+    local lines_n="${1:-100}"
+    local logs="" esc=""
     if [ "$(get_init_system)" == "systemd" ] && command_exists journalctl; then
-        logs=$(journalctl -u "${probe_server_svc}" -n 80 --no-pager 2>/dev/null || true)
+        logs=$(journalctl -u "${probe_server_svc}" -n "$lines_n" --no-pager 2>/dev/null || true)
     elif [ -s "$probe_server_log" ]; then
-        logs=$(tail -n 80 "$probe_server_log" 2>/dev/null || true)
+        logs=$(tail -n "$lines_n" "$probe_server_log" 2>/dev/null || true)
     fi
-    local esc
     esc=$(printf '\033')
-    pw=$(printf '%s\n' "$logs" | tr -d '\r' | sed "s/${esc}\[[0-9;]*[a-zA-Z]//g" | sed -n 's/.*[Pp]assword:[[:space:]]*\([^[:space:],;]*\).*/\1/p' | tail -n 1)
-    printf '%s' "$pw"
+    printf '%s\n' "$logs" | tr -d '\r' | sed "s/${esc}\[[0-9;]*[a-zA-Z]//g"
 }
 
-# 构造 JSON 字段并调用 Komari 本地 API: 登录并自动新建节点获取真实 Token
+# 从主控启动日志同时提取初始化用户名与密码 (写入 PROBE_LOG_USER / PROBE_LOG_PASS)
+probe_server_extract_log_creds() {
+    PROBE_LOG_USER=""
+    PROBE_LOG_PASS=""
+    local clean_logs=""
+    clean_logs=$(probe_server_get_clean_logs 100)
+    [ -z "$clean_logs" ] && return 1
+
+    PROBE_LOG_USER=$(printf '%s\n' "$clean_logs" \
+        | sed -n 's/.*[Uu]sername[[:space:]]*[:=][[:space:]]*["'\'']*\([^[:space:],;"'\'']*\)["'\'']*.*/\1/p' \
+        | tail -n 1)
+    PROBE_LOG_PASS=$(printf '%s\n' "$clean_logs" \
+        | sed -n 's/.*[Pp]assword[[:space:]]*[:=][[:space:]]*["'\'']*\([^[:space:],;"'\'']*\)["'\'']*.*/\1/p' \
+        | tail -n 1)
+
+    [ -n "$PROBE_LOG_PASS" ] || return 1
+    return 0
+}
+
+# 兼容保留: 仅输出日志中的初始密码
+probe_server_extract_log_password() {
+    probe_server_extract_log_creds >/dev/null 2>&1 || true
+    printf '%s' "${PROBE_LOG_PASS:-}"
+}
+
+# 从 HTTP 响应头安全提取 Set-Cookie 键值对 (绕过 curl -b 在本地 HTTP 下丢弃 Secure Cookie 的限制)
+probe_extract_cookie_header() {
+    local hdr_file="$1"
+    [ -r "$hdr_file" ] || return 0
+    awk '
+    {
+        sub(/\r$/, "")
+        low = tolower($0)
+        if (low ~ /^set-cookie:[ \t]*/) {
+            sub(/^[^:]*:[ \t]*/, "")
+            sub(/;.*$/, "")
+            if ($0 ~ /^[^=]+=.+/) {
+                if (out != "") out = out "; "
+                out = out $0
+            }
+        }
+    }
+    END { printf "%s", out }
+    ' "$hdr_file"
+}
+
+# 调用 Komari 本地 API: 登录并自动新建节点获取真实 Token
+# 返回码: 0=成功 (结果写入 PROBE_API_TOKEN) | 1=登录失败 | 2=建节点接口失败 | 3=网络/连接异常
+# 详细诊断信息写入 PROBE_API_ERR (避免外层吞掉真实报错)
 probe_api_create_node_token() {
     local base_url="$1"
     local username="$2"
     local password="$3"
     local node_name="$4"
-    local cookie_file="/tmp/.komari_cookie.$$"
-    local login_body="" add_body="" login_resp="" add_resp="" token=""
+    local hdr_file="/tmp/.komari_hdr.$$"
+    local login_body="" add_body="" login_resp="" login_http="" login_body_resp=""
+    local cookie_hdr="" login_bearer="" add_resp="" add_http="" add_body_resp="" token=""
 
-    rm -f "$cookie_file"
-    (umask 077; : > "$cookie_file")
+    PROBE_API_TOKEN=""
+    PROBE_API_ERR=""
+
+    rm -f "$hdr_file"
+    (umask 077; : > "$hdr_file")
 
     if command_exists jq; then
         login_body=$(jq -cn --arg u "$username" --arg p "$password" '{username:$u, password:$p}')
@@ -4285,42 +4336,146 @@ probe_api_create_node_token() {
         add_body=$(printf '{"name":"%s"}' "$(probe_json_escape "$node_name")")
     fi
 
-    local login_http=""
     login_resp=$(curl -sS --connect-timeout 3 --max-time 8 \
-        -c "$cookie_file" \
+        -D "$hdr_file" \
         -H "Content-Type: application/json" \
+        -H "Origin: ${base_url}" \
+        -H "Referer: ${base_url}/" \
         -X POST "${base_url}/api/login" \
         -d "$login_body" \
-        -w "\n%{http_code}" 2>/dev/null || true)
+        -w "\n%{http_code}" 2>&1 || true)
     login_http=$(printf '%s\n' "$login_resp" | tail -n 1)
+    login_body_resp=$(printf '%s\n' "$login_resp" | sed '$d' | tr -d '\r\n' | cut -c1-200)
 
-    local login_body_resp
-    login_body_resp=$(printf '%s\n' "$login_resp" | sed '$d')
+    if [[ ! "$login_http" =~ ^[0-9]{3}$ ]] || [ "$login_http" = "000" ]; then
+        rm -f "$hdr_file"
+        PROBE_API_ERR="无法连接主控登录接口 (${base_url}/api/login): ${login_body_resp:-连接超时/被拒绝}"
+        return 3
+    fi
+
     if [ "$login_http" != "200" ] || printf '%s' "$login_body_resp" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"error"'; then
-        rm -f "$cookie_file"
+        rm -f "$hdr_file"
+        PROBE_API_ERR="登录接口 (/api/login) 失败 [HTTP ${login_http}]: ${login_body_resp:-无响应体}"
         return 1
     fi
 
-    add_resp=$(curl -sS --connect-timeout 3 --max-time 8 \
-        -b "$cookie_file" \
-        -H "Content-Type: application/json" \
-        -X POST "${base_url}/api/admin/client/add" \
-        -d "$add_body" 2>/dev/null || true)
-    rm -f "$cookie_file"
+    cookie_hdr=$(probe_extract_cookie_header "$hdr_file")
+    rm -f "$hdr_file"
 
-    if [ -n "$add_resp" ]; then
+    if [ -z "$cookie_hdr" ] && [ -n "$login_body_resp" ]; then
         if command_exists jq; then
-            token=$(printf '%s' "$add_resp" | jq -r '.token // .data.token // empty' 2>/dev/null)
+            login_bearer=$(printf '%s' "$login_body_resp" | jq -r '.token // .data.token // empty' 2>/dev/null)
         else
-            token=$(printf '%s' "$add_resp" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+            login_bearer=$(printf '%s' "$login_body_resp" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+        fi
+    fi
+
+    if [ -z "$cookie_hdr" ] && [ -z "$login_bearer" ]; then
+        PROBE_API_ERR="登录返回 HTTP 200 但响应头未返回 Set-Cookie 会话凭据: ${login_body_resp:-无响应体}"
+        return 2
+    fi
+
+    local auth_headers=(-H "Content-Type: application/json" -H "Origin: ${base_url}" -H "Referer: ${base_url}/")
+    [ -n "$cookie_hdr" ] && auth_headers+=(-H "Cookie: ${cookie_hdr}")
+    [ -n "$login_bearer" ] && auth_headers+=(-H "Authorization: Bearer ${login_bearer}")
+
+    add_resp=$(curl -sS --connect-timeout 3 --max-time 8 \
+        "${auth_headers[@]}" \
+        -X POST "${base_url}/api/admin/client/add" \
+        -d "$add_body" \
+        -w "\n%{http_code}" 2>&1 || true)
+    add_http=$(printf '%s\n' "$add_resp" | tail -n 1)
+    add_body_resp=$(printf '%s\n' "$add_resp" | sed '$d' | tr -d '\r\n' | cut -c1-200)
+
+    if [[ ! "$add_http" =~ ^[0-9]{3}$ ]] || [ "$add_http" = "000" ]; then
+        PROBE_API_ERR="建节点接口 (/api/admin/client/add) 连接异常: ${add_body_resp:-连接超时}"
+        return 3
+    fi
+
+    if [ "$add_http" != "200" ] || printf '%s' "$add_body_resp" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"error"'; then
+        PROBE_API_ERR="登录成功，但建节点接口 (/api/admin/client/add) 失败 [HTTP ${add_http}]: ${add_body_resp:-无响应体}"
+        return 2
+    fi
+
+    if [ -n "$add_body_resp" ]; then
+        if command_exists jq; then
+            token=$(printf '%s' "$add_body_resp" | jq -r '.token // .data.token // empty' 2>/dev/null)
+        else
+            token=$(printf '%s' "$add_body_resp" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
         fi
     fi
 
     if [ -n "$token" ] && [ "$token" != "null" ]; then
-        printf '%s' "$token"
+        PROBE_API_TOKEN="$token"
+        PROBE_API_ERR=""
         return 0
     fi
+
+    PROBE_API_ERR="建节点接口返回 HTTP 200 但未解析到 token 字段: ${add_body_resp:-无响应体}"
     return 2
+}
+
+# 智能多凭据尝试自动配对本机主控 (按 配置账密 -> 日志真实账密 -> admin+配置密码 依次尝试)
+# 成功时自动同步真实生效的账号密码到 /opt/komari/server.conf，并设置 PROBE_API_TOKEN / PROBE_PAIRED_USER / PROBE_PAIRED_PASS
+probe_api_auto_pair_local() {
+    local base_url="$1"
+    local cfg_user="$2"
+    local cfg_pass="$3"
+    local node_name="$4"
+    local rc=1
+
+    PROBE_API_TOKEN=""
+    PROBE_API_ERR=""
+    PROBE_PAIRED_USER="$cfg_user"
+    PROBE_PAIRED_PASS="$cfg_pass"
+
+    # 尝试 1: 使用当前配置的账号密码
+    if [ -n "$cfg_pass" ]; then
+        rc=0
+        probe_api_create_node_token "$base_url" "$cfg_user" "$cfg_pass" "$node_name" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            return 0
+        fi
+        # 若登录已成功只是建节点接口出错 (rc=2) 或网络不通 (rc=3)，无需重复换密码触发限流
+        if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+            return "$rc"
+        fi
+    fi
+
+    # 尝试 2: 从主控启动日志同时提取实际初始化的 用户名 + 密码 (兼容忽略 ADMIN_USERNAME/ADMIN_PASSWORD 的版本)
+    if probe_server_extract_log_creds; then
+        local lu="${PROBE_LOG_USER:-admin}"
+        local lp="${PROBE_LOG_PASS}"
+        if [ "$lu" != "$cfg_user" ] || [ "$lp" != "$cfg_pass" ]; then
+            yellow "检测到主控日志初始化凭据 (账号: ${lu})，正在自动重试配对..."
+            rc=0
+            probe_api_create_node_token "$base_url" "$lu" "$lp" "$node_name" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+                PROBE_PAIRED_USER="$lu"
+                PROBE_PAIRED_PASS="$lp"
+                probe_server_save_conf_key "PROBE_ADMIN_USER" "$lu"
+                probe_server_save_conf_key "PROBE_ADMIN_PASS" "$lp"
+                return 0
+            fi
+            if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+                return "$rc"
+            fi
+        fi
+    fi
+
+    # 尝试 3: 若自定义了非 admin 用户名，测试主控是否仅采纳了密码而保留了默认账号 admin
+    if [ "$cfg_user" != "admin" ] && [ -n "$cfg_pass" ]; then
+        rc=0
+        probe_api_create_node_token "$base_url" "admin" "$cfg_pass" "$node_name" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            PROBE_PAIRED_USER="admin"
+            PROBE_PAIRED_PASS="$cfg_pass"
+            probe_server_save_conf_key "PROBE_ADMIN_USER" "admin"
+            return 0
+        fi
+    fi
+
+    return "$rc"
 }
 
 probe_server_register_and_start() {
@@ -4407,7 +4562,11 @@ EOF
     local port
     port=$(probe_server_get_port)
     yellow "正在等待 Komari 主控面板完成初始化..."
-    probe_server_wait_ready "$port" || sleep 2
+    if probe_server_wait_ready "$port"; then
+        sleep 1
+    else
+        sleep 2
+    fi
 
     if is_process_alive "${probe_server_bin}" "${probe_server_svc}"; then
         [ "$silent_summary" -eq 1 ] && return 0
@@ -4423,13 +4582,16 @@ EOF
 probe_show_access_summary() {
     local mode="${1:-all}"
     local node_label="${2:-}"
-    local port pub_v4 pub_v6 admin_u admin_p log_pw
+    local port pub_v4 pub_v6 admin_u admin_p log_u="" log_pw=""
     port=$(probe_server_get_port)
     pub_v4=$(detect_ipv4)
     pub_v6=$(detect_ipv6)
     admin_u=$(probe_server_get_conf_val "PROBE_ADMIN_USER" "admin")
     admin_p=$(probe_server_get_conf_val "PROBE_ADMIN_PASS" "")
-    log_pw=$(probe_server_extract_log_password)
+    if probe_server_extract_log_creds; then
+        log_u="${PROBE_LOG_USER:-}"
+        log_pw="${PROBE_LOG_PASS:-}"
+    fi
 
     echo ""
     if [ "$mode" == "all" ]; then
@@ -4448,6 +4610,9 @@ probe_show_access_summary() {
         echo -e " 初始随机密码 (日志) : ${purple}${log_pw}${re}"
     else
         echo -e " 管理员密码          : ${yellow}使用已有数据库密码 (若遗忘可在选项 1/2 重置数据库)${re}"
+    fi
+    if [ -n "$log_pw" ] && { [ -n "$log_u" ] && [ "$log_u" != "$admin_u" ] || [ "$log_pw" != "$admin_p" ]; }; then
+        echo -e " 日志检测初始凭据    : ${yellow}账号=${log_u:-admin} / 密码=${log_pw}${re}"
     fi
     if [ -n "$node_label" ]; then
         echo -e " 本机监控节点        : ${green}${node_label} (已自动配对并上报，打开网页即可看到在线数据！)${re}"
@@ -4540,8 +4705,11 @@ probe_server_install() {
                 reading "4) 当前数据库管理员密码 (回车沿用已保存密码 $(probe_mask_secret "$cur_pass")，用于自动接入本机探针): " in_pass
                 [ -n "$in_pass" ] && cur_pass="$in_pass"
             else
-                local log_pw
-                log_pw=$(probe_server_extract_log_password)
+                local log_pw=""
+                if probe_server_extract_log_creds; then
+                    log_pw="${PROBE_LOG_PASS}"
+                    [ -n "${PROBE_LOG_USER:-}" ] && [ -z "$in_user" ] && cur_user="${PROBE_LOG_USER}"
+                fi
                 if [ -n "$log_pw" ]; then
                     reading "4) 当前数据库管理员密码 (回车使用日志中的初始密码 ${log_pw}): " in_pass
                     cur_pass="${in_pass:-$log_pw}"
@@ -5058,45 +5226,53 @@ probe_all_in_one_install() {
 
     # 2. 自动调用本机主控 API 登录并创建本机节点，直接拿到真实 Token
     yellow "\n正在自动连接本机主控面板 (${local_ep}) 创建节点并获取 Token..."
-    local auto_token="" log_pw=""
-    if [ -n "$admin_p" ]; then
-        auto_token=$(probe_api_create_node_token "$local_ep" "$admin_u" "$admin_p" "$node_name" || true)
-    fi
+    local auto_token="" pair_rc=0
+    probe_api_auto_pair_local "$local_ep" "$admin_u" "$admin_p" "$node_name" || pair_rc=$?
+    auto_token="${PROBE_API_TOKEN:-}"
+    admin_u="${PROBE_PAIRED_USER:-$admin_u}"
+    admin_p="${PROBE_PAIRED_PASS:-$admin_p}"
 
-    # 若预设密码登录失败，尝试从启动日志提取 Komari 自动生成的初始密码重试
-    if [ -z "$auto_token" ]; then
-        log_pw=$(probe_server_extract_log_password)
-        if [ -n "$log_pw" ] && [ "$log_pw" != "$admin_p" ]; then
-            auto_token=$(probe_api_create_node_token "$local_ep" "$admin_u" "$log_pw" "$node_name" || true)
-            if [ -n "$auto_token" ]; then
-                admin_p="$log_pw"
-                probe_server_save_conf_key "PROBE_ADMIN_PASS" "$admin_p"
-            fi
-        fi
-    fi
-
-    # 若保留了旧数据库导致密码不一致，交互模式下提供优雅兜底 (重试密码或手动填 Token)
+    # 若自动配对失败，明确打印真实错误原因与主控初始化日志，并提供精准交互兜底
     if [ -z "$auto_token" ] && [ "$interactive" -eq 1 ]; then
-        yellow "自动登录本机主控未通过 (通常因为保留了旧数据库且之前在网页改过密码)。"
-        green "  1. 输入当前主控后台密码，继续自动创建节点并接入"
+        echo ""
+        red "[自动配对失败诊断] ${PROBE_API_ERR:-未知原因 (退出码: ${pair_rc})}"
+        local diag_logs=""
+        diag_logs=$(probe_server_get_clean_logs 40 | grep -iE 'user|pass|admin|account|error|listen|fail' | tail -n 6 || true)
+        if [ -n "$diag_logs" ]; then
+            yellow "[主控相关日志片段]:"
+            printf '%s\n' "$diag_logs" | while IFS= read -r dline; do
+                echo -e "  ${dline}"
+            done
+        fi
+        echo ""
+
+        local def_fb="1"
+        [ "$pair_rc" -eq 2 ] && def_fb="2"
+        green "  1. 重新输入主控管理员账号密码重试自动配对 (若遇 429 限流会自动重启主控清除)"
         green "  2. 直接粘贴已有节点 Token 完成接入"
         green "  3. 仅保留已启动的主控面板，稍后再接探针"
         local fb_choice=""
-        reading "请选择处理方式 (1-3，回车默认 1): " fb_choice
-        case "${fb_choice:-1}" in
+        reading "请选择处理方式 (1-3，回车默认 ${def_fb}): " fb_choice
+        case "${fb_choice:-$def_fb}" in
             1)
+                if printf '%s' "${PROBE_API_ERR:-}" | grep -q 'HTTP 429'; then
+                    yellow "检测到主控触发登录限流 (HTTP 429)，正在重启主控清除限流状态..."
+                    probe_server_restart >/dev/null 2>&1 || true
+                    probe_server_wait_ready "$port" || sleep 2
+                fi
                 local retry_u="" retry_p=""
                 reading "请输入当前主控管理员账号 (回车默认 ${admin_u}): " retry_u
                 [ -n "$retry_u" ] && admin_u="$retry_u"
-                reading "请输入当前主控管理员密码: " retry_p
-                if [ -n "$retry_p" ]; then
-                    auto_token=$(probe_api_create_node_token "$local_ep" "$admin_u" "$retry_p" "$node_name" || true)
-                    if [ -n "$auto_token" ]; then
-                        admin_p="$retry_p"
+                reading "请输入当前主控管理员密码 (回车沿用当前密码): " retry_p
+                [ -n "$retry_p" ] && admin_p="$retry_p"
+                if [ -n "$admin_p" ]; then
+                    if probe_api_create_node_token "$local_ep" "$admin_u" "$admin_p" "$node_name"; then
+                        auto_token="${PROBE_API_TOKEN:-}"
                         probe_server_save_conf_key "PROBE_ADMIN_USER" "$admin_u"
                         probe_server_save_conf_key "PROBE_ADMIN_PASS" "$admin_p"
                     else
-                        red "登录仍未通过，请先打开主控网页确认账号密码，或稍后进菜单 14 选 [3] 粘贴 Token。"
+                        red "重试仍失败: ${PROBE_API_ERR:-请核对账号密码}"
+                        yellow "提示: 主控已正常运行，可打开网页核对账号/复制 Token 后进菜单 14 选 [3] 接入。"
                         probe_show_access_summary "server"
                         return 1
                     fi
@@ -5113,7 +5289,8 @@ probe_all_in_one_install() {
     fi
 
     if [ -z "$auto_token" ]; then
-        yellow "主控面板已启动成功，但未能自动获取节点 Token，请打开网页添加节点后执行 sb --probe-on。"
+        red "[自动配对未完成] ${PROBE_API_ERR:-未能自动获取节点 Token}"
+        yellow "主控面板已启动成功，请打开网页添加节点后执行 sb --probe-on。"
         probe_show_access_summary "server"
         return 1
     fi
@@ -5219,21 +5396,20 @@ probe_install() {
             reading "请输入选择 (1-3，回车默认 ${def_local_auth}): " auth_mode
             auth_mode="${auth_mode:-$def_local_auth}"
             if [ "$auth_mode" == "1" ]; then
-                local lu lp ln auto_tk
+                local lu lp ln
                 lu=$(probe_server_get_conf_val "PROBE_ADMIN_USER" "admin")
                 lp=$(probe_server_get_conf_val "PROBE_ADMIN_PASS" "")
-                [ -z "$lp" ] && lp=$(probe_server_extract_log_password)
                 ln=$(probe_default_node_name)
                 local in_ln=""
                 reading "请输入本机节点名称 (回车默认 ${ln}): " in_ln
                 [ -n "$in_ln" ] && ln="$in_ln"
-                auto_tk=$(probe_api_create_node_token "$local_ep" "$lu" "$lp" "$ln" || true)
-                if [ -n "$auto_tk" ]; then
-                    tk="$auto_tk"
+                if probe_api_auto_pair_local "$local_ep" "$lu" "$lp" "$ln"; then
+                    tk="${PROBE_API_TOKEN:-}"
                     adk=""
                     green "已自动获取本机节点 Token ($(probe_mask_secret "$tk"))！"
                 else
-                    yellow "自动获取失败 (可能后台密码已修改)，请切换为手动粘贴 Token："
+                    red "[自动申请 Token 失败] ${PROBE_API_ERR:-请检查本机主控状态或账号密码}"
+                    yellow "请切换为手动粘贴节点 Token："
                     reading "请输入节点 Token: " in_tk
                     tk="$in_tk"
                     adk=""
