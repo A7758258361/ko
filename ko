@@ -1070,8 +1070,21 @@ download_binary() {
     fi
 
     version="${tag#v}"
+    local is_musl=0
+    if [ "$OSID" = "alpine" ] || ls /lib/ld-musl-*.so.1 >/dev/null 2>&1 || (ldd --version 2>&1 | grep -qi musl); then
+        is_musl=1
+    fi
+
     if [ "$kind" = "core" ]; then
-        asset="sing-box-${version}-linux-${ARCH}.tar.gz"
+        if [ "$is_musl" -eq 1 ]; then
+            asset="sing-box-${version}-linux-${ARCH}-musl.tar.gz"
+            # 若目标版本无 -musl 资产 (如手动指定 v1.12.x 静态版)，自动回退无后缀包
+            if [ -s "$index" ] && ! jq -e --arg n "$asset" '.assets[]? | select(.name==$n)' "$index" >/dev/null 2>&1; then
+                asset="sing-box-${version}-linux-${ARCH}.tar.gz"
+            fi
+        else
+            asset="sing-box-${version}-linux-${ARCH}.tar.gz"
+        fi
     else
         asset="cloudflared-linux-${CFARCH}"
     fi
@@ -1141,12 +1154,22 @@ download_binary() {
     fi
 
     if [ "$kind" = "core" ]; then
-        local member="sing-box-${version}-linux-${ARCH}/sing-box"
-        if ! tar -xOzf "$archive" "$member" > "$target" 2>/dev/null; then
-            rm -f "$index" "$archive" "$target"
+        local unpack="${dir}/unpack"
+        mkdir -p "$unpack"
+        if ! tar -xzf "$archive" -C "$unpack" 2>/dev/null; then
+            rm -rf "$index" "$archive" "$unpack" "$target"
             red "sing-box 解压失败"
             return 1
         fi
+        local extracted
+        extracted=$(find "$unpack" -type f -name "sing-box" 2>/dev/null | head -n1)
+        if [ -z "$extracted" ] || [ ! -s "$extracted" ]; then
+            rm -rf "$index" "$archive" "$unpack" "$target"
+            red "sing-box 解压后未找到有效可执行文件"
+            return 1
+        fi
+        mv -f "$extracted" "$target"
+        rm -rf "$unpack"
     else
         mv -f "$archive" "$target" || { rm -f "$index" "$archive"; return 1; }
     fi
@@ -1155,11 +1178,18 @@ download_binary() {
     chown "root:${SVC_USER}" "$target"
     chmod 750 "$target"
 
-    local vflag
+    local vflag ver_out rc=0
     vflag=$([ "$kind" = "core" ] && echo "version" || echo "--version")
-    if ! "$target" "$vflag" >/dev/null 2>&1; then
+    ver_out=$("$target" "$vflag" 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        local fsize
+        fsize=$(wc -c < "$target" 2>/dev/null || echo 0)
+        red "下载的 ${kind} 二进制无法在当前系统执行 (退出码: ${rc} | 大小: ${fsize} B)"
+        [ -n "$ver_out" ] && yellow "错误详情: ${ver_out}"
+        if [ "$rc" -eq 137 ]; then
+            yellow "提示: 退出码 137 表示内存不足被内核 OOM 强杀，请先运行 sb --swap-on 开启 Swap，或使用 SB_VERSION=v1.12.17 指定更轻量的纯静态版本。"
+        fi
         rm -f "$target"
-        red "下载的 ${kind} 二进制无法在当前系统执行"
         return 1
     fi
     return 0
