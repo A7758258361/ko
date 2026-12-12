@@ -8,7 +8,7 @@ umask 077
 export LANG=C.UTF-8
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-VERSION="2.0.0"
+VERSION="2.0.1"
 ROOT="/etc/sing-box"
 CONF="$ROOT/conf"
 SB="$ROOT/sing-box"
@@ -150,18 +150,73 @@ commit_json(){
 
 # Dependencies: install only missing packages; do not run a blind full system upgrade.
 install_deps(){
-  local missing=() c
-  for c in curl jq openssl tar sha256sum; do have "$c" || missing+=("$c"); done
-  ((${#missing[@]} == 0)) && return 0
-  yellow "需要安装基础依赖：${missing[*]}"
-  if have apk; then
-    apk add --no-cache bash curl jq openssl tar coreutils ca-certificates iproute2 || return 1
-  elif have apt-get; then
-    DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Languages=none || return 1
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bash curl jq openssl tar coreutils ca-certificates iproute2 || return 1
-  elif have dnf; then dnf install -y bash curl jq openssl tar coreutils ca-certificates iproute || return 1
-  elif have yum; then yum install -y bash curl jq openssl tar coreutils ca-certificates iproute || return 1
-  else red '未识别的软件包管理器，无法自动安装依赖。'; return 1; fi
+  # 64 MiB 容器必须按需、逐包安装；禁止一次性拉起大型 apt/dpkg 事务。
+  # 只检查命令是否存在，不把“包名”误当成“命令名”。
+  local -a packages=()
+  local pkg
+
+  have curl      || packages+=(curl)
+  have jq        || packages+=(jq)
+  have openssl   || packages+=(openssl)
+  have tar       || packages+=(tar)
+  have sha256sum || packages+=(coreutils)
+  have ss        || packages+=(iproute2)
+  [[ -s /etc/ssl/certs/ca-certificates.crt ]] || packages+=(ca-certificates)
+
+  if ((${#packages[@]} == 0)); then
+    green '基础依赖已齐全，跳过 APT/APK 安装。'
+    return 0
+  fi
+
+  yellow "仅安装缺失依赖（逐个安装，适配 64 MiB 内存）：${packages[*]}"
+
+  if have apt-get; then
+    # apt 索引已存在时不重复执行 apt-get update；更新索引在这类容器中
+    # 可能比安装单个 jq 占用更多瞬时内存。仅在完全没有索引时才更新。
+    if ! find /var/lib/apt/lists -maxdepth 1 -type f -name '*_Packages*' -print -quit 2>/dev/null | grep -q .; then
+      yellow '未发现本地 APT 软件包索引，先更新索引…'
+      DEBIAN_FRONTEND=noninteractive apt-get \
+        -o Acquire::Languages=none \
+        -o Dpkg::Use-Pty=0 \
+        update || { red 'APT 索引更新失败。'; return 1; }
+    fi
+    for pkg in "${packages[@]}"; do
+      yellow "正在单独安装：$pkg"
+      if ! DEBIAN_FRONTEND=noninteractive apt-get \
+        -o Dpkg::Use-Pty=0 \
+        -o APT::Install-Recommends=false \
+        -o APT::Install-Suggests=false \
+        install -y --no-install-recommends --no-install-suggests "$pkg"; then
+        red "依赖安装失败：$pkg。已停止后续安装，避免继续增加内存压力。"
+        return 1
+      fi
+    done
+  elif have apk; then
+    for pkg in "${packages[@]}"; do
+      yellow "正在单独安装：$pkg"
+      apk add --no-cache "$pkg" || { red "依赖安装失败：$pkg"; return 1; }
+    done
+  elif have dnf; then
+    for pkg in "${packages[@]}"; do
+      yellow "正在单独安装：$pkg"
+      dnf install -y "$pkg" || { red "依赖安装失败：$pkg"; return 1; }
+    done
+  elif have yum; then
+    for pkg in "${packages[@]}"; do
+      yellow "正在单独安装：$pkg"
+      yum install -y "$pkg" || { red "依赖安装失败：$pkg"; return 1; }
+    done
+  else
+    red '未识别的软件包管理器，无法自动安装依赖。'
+    return 1
+  fi
+
+  # 安装后复核脚本实际依赖的命令，避免包管理器“成功”但工具仍缺失。
+  for pkg in curl jq openssl tar sha256sum ss; do
+    have "$pkg" || { red "依赖复核失败：缺少命令 $pkg"; return 1; }
+  done
+  [[ -s /etc/ssl/certs/ca-certificates.crt ]] || { red '依赖复核失败：CA 证书包不可用。'; return 1; }
+  green '基础依赖安装并复核完成。'
 }
 
 get_arch(){
