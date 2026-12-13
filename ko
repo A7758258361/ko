@@ -1,8 +1,16 @@
 #!/bin/sh
 # ==============================================================
-# KO Lite V4.0
-# Alpine Linux / Debian
-# Native sh / OpenRC / systemd
+# KO Lite V5.0 (融合稳定版)
+# Alpine Linux / Debian / Ubuntu | Native POSIX sh | OpenRC / systemd
+#
+# 架构特性：
+# 1. 官方 GitHub 源 + 强制 SHA256 校验（支持 KO_GH_PROXY 镜像前缀）
+# 2. 单一真相源 state.json + 互斥锁 + sing-box check 预检 + 异常自动回滚
+# 3. 纯 POSIX sh + 核心内置证书生成（免装 bash / openssl / lsof）
+# 4. 真实 cgroup 内存识别 + 6 档动态 GOMEMLIMIT + 容器安全 Swap 与低内存内核调优
+# 5. 双层守护（秒级拉起 PID 追踪 + 每分钟巡检），深度修复精简 Alpine LXC 容器 crond 异常
+# 6. 智能防火墙兼容（iptables/ip6tables 自动降级无 comment 模块 + ufw + firewalld）
+# 7. 自检与测速支持 DoH 自动借道绕过 53 端口劫持 + 抗探测风控合规提示
 # ==============================================================
 
 ko_install_manager() {
@@ -20,7 +28,7 @@ ko_install_manager() {
     ROOT="/etc/sing-box"
 
     if [ -L "$LIB" ] || [ -L "$ROOT" ]; then
-        echo "管理目录不能是软链接"
+        echo "管理目录不能是软链接：$LIB 或 $ROOT"
         exit 1
     fi
 
@@ -35,14 +43,14 @@ ko_install_manager() {
 
     cat > "$TEMP" <<'KO_MANAGER_EOF'
 #!/bin/sh
-# KO_LITE_V4_MANAGER
+# KO_LITE_V5_MANAGER
 
 set -eu
 umask 077
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-VERSION="4.0.0"
+VERSION="5.0.0"
 
 L="/usr/local/lib/ko-sb"
 D="/etc/sing-box"
@@ -65,11 +73,13 @@ WLOG="$D/watchdog.log"
 
 SWAP="/swapfile_sb"
 BBR="/etc/sysctl.d/99-ko-lite-bbr.conf"
+LOWMEM="/etc/sysctl.d/99-ko-lite-lowmem.conf"
 
 DEFAULT_VERSION="1.14.9"
 
 CF_DEFAULT="${CFIP:-cdns.doon.eu.org}"
 CF_PORT="${CFPORT:-443}"
+GH_PROXY="${KO_GH_PROXY:-}"
 
 SNI_DEFAULT="www.iij.ad.jp"
 NTP_DEFAULT="time.apple.com"
@@ -171,14 +181,12 @@ ko_clear() {
 }
 
 ko_init() {
-    if [ -d /run/systemd/system ] &&
-       ko_have systemctl; then
+    if [ -d /run/systemd/system ] && ko_have systemctl; then
         echo systemd
-
-    elif ko_have rc-service &&
-         [ -x /sbin/openrc-run ]; then
+    elif ko_have rc-service && [ -x /sbin/openrc-run ]; then
         echo openrc
-
+    elif [ -x /sbin/openrc-run ] || ko_have rc-service; then
+        echo openrc
     else
         echo unknown
     fi
@@ -186,34 +194,22 @@ ko_init() {
 
 ko_arch() {
     case "$(uname -m)" in
-        x86_64|amd64)
-            echo amd64
-            ;;
-        aarch64|arm64)
-            echo arm64
-            ;;
-        i386|i486|i586|i686)
-            echo 386
-            ;;
-        armv7|armv7l)
-            echo armv7
-            ;;
-        s390x)
-            echo s390x
-            ;;
-        *)
-            return 1
-            ;;
+        x86_64|amd64)      echo amd64 ;;
+        aarch64|arm64)     echo arm64 ;;
+        i386|i486|i586|i686) echo 386 ;;
+        armv7|armv7l)      echo armv7 ;;
+        s390x)             echo s390x ;;
+        *)                 return 1 ;;
     esac
 }
 
 ko_os() {
     if [ -f /etc/alpine-release ]; then
         echo "Alpine $(cat /etc/alpine-release)"
-
+    elif [ -f /etc/os-release ]; then
+        awk -F= '$1=="PRETTY_NAME"{gsub(/"/,"",$2); print $2; exit}' /etc/os-release
     elif [ -f /etc/debian_version ]; then
         echo "Debian $(cat /etc/debian_version)"
-
     else
         echo Linux
     fi
@@ -229,11 +225,8 @@ ko_random_hex() {
 
 ko_random_key() {
     local length
-
     length="$1"
-
-    dd if=/dev/urandom bs="$length" count=1 \
-        2>/dev/null | base64 | tr -d '\r\n'
+    dd if=/dev/urandom bs="$length" count=1 2>/dev/null | base64 | tr -d '\r\n'
 }
 
 ko_random_port() {
@@ -245,20 +238,14 @@ ko_random_port() {
 
 ko_valid_port() {
     case "$1" in
-        ''|*[!0-9]*)
-            return 1
-            ;;
+        ''|*[!0-9]*) return 1 ;;
     esac
-
-    [ "${#1}" -le 5 ] &&
-        [ "$1" -ge 1 ] &&
-        [ "$1" -le 65535 ]
+    [ "${#1}" -le 5 ] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
 }
 
 ko_valid_uuid() {
     printf '%s\n' "$1" |
-        grep -Eq \
-        '^[a-fA-F0-9]{8}-([a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$'
+        grep -Eq '^[a-fA-F0-9]{8}-([a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$'
 }
 
 ko_ipv4() {
@@ -266,13 +253,11 @@ ko_ipv4() {
         BEGIN {
             n=split(ip,a,".")
             if(n!=4) exit 1
-
             for(i=1;i<=4;i++){
                 if(a[i]!~/^[0-9]+$/) exit 1
                 if(length(a[i])>3) exit 1
                 if(a[i]+0>255) exit 1
             }
-
             exit 0
         }
     '
@@ -284,28 +269,18 @@ ko_ipv6() {
             if(ip!~/^[A-Fa-f0-9:]+$/) exit 1
             if(index(ip,":")==0) exit 1
             if(ip~/:::/) exit 1
-
             compressed=index(ip,"::")>0
-
             t=ip
-
             if(gsub(/::/,"@",t)>1) exit 1
-
-            if(!compressed && (ip~/^:/ || ip~/:$/))
-                exit 1
-
+            if(!compressed && (ip~/^:/ || ip~/:$/)) exit 1
             n=split(ip,a,":")
             groups=0
-
             for(i=1;i<=n;i++){
                 if(a[i]=="") continue
                 if(length(a[i])>4) exit 1
                 groups++
             }
-
-            if(compressed)
-                exit !(groups<8)
-
+            if(compressed) exit !(groups<8)
             exit !(groups==8)
         }
     '
@@ -320,22 +295,13 @@ ko_host() {
         awk '
             {
                 if(length($0)>253) exit 1
-
                 n=split($0,a,".")
-
                 if(n<2) exit 1
-
                 for(i=1;i<=n;i++){
-                    if(length(a[i])<1 || length(a[i])>63)
-                        exit 1
-
-                    if(a[i]!~/^[A-Za-z0-9-]+$/)
-                        exit 1
-
-                    if(a[i]~/^-/ || a[i]~/-$/)
-                        exit 1
+                    if(length(a[i])<1 || length(a[i])>63) exit 1
+                    if(a[i]!~/^[A-Za-z0-9-]+$/) exit 1
+                    if(a[i]~/^-/ || a[i]~/-$/) exit 1
                 }
-
                 exit 0
             }
         '
@@ -347,28 +313,27 @@ ko_strip_ip() {
 
 ko_ipv6_enabled() {
     [ -r /proc/net/if_inet6 ] &&
-    [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 \
-        2>/dev/null || echo 0)" != 1 ]
+    [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)" != 1 ]
+}
+
+ko_is_container() {
+    [ -f /.dockerenv ] ||
+    [ -f /run/.containerenv ] ||
+    [ -f /run/systemd/container ] ||
+    grep -qaE 'container=|lxc|docker|kubepods' /proc/1/environ /proc/1/cgroup 2>/dev/null
 }
 
 # ==============================================================
-# 真实内存与低内存参数
+# 真实 cgroup 内存识别、6 档低内存参数与内核缓冲保护
 # ==============================================================
 
 ko_memory() {
     local host result limit value file cg
 
-    host=$(awk '/^MemTotal:/{
-        print int($2/1024)
-        exit
-    }' /proc/meminfo)
-
+    host=$(awk '/^MemTotal:/{print int($2/1024); exit}' /proc/meminfo)
     result="${host:-64}"
 
-    cg=$(awk -F: '$1=="0"{
-        print $3
-        exit
-    }' /proc/self/cgroup 2>/dev/null || true)
+    cg=$(awk -F: '$1=="0"{print $3; exit}' /proc/self/cgroup 2>/dev/null || true)
 
     for file in \
         /sys/fs/cgroup/memory.max \
@@ -376,27 +341,17 @@ ko_memory() {
         /sys/fs/cgroup/memory/memory.limit_in_bytes
     do
         [ -r "$file" ] || continue
-
         limit=$(cat "$file" 2>/dev/null || true)
-
         case "$limit" in
-            ''|max|*[!0-9]*)
-                continue
-                ;;
+            ''|max|*[!0-9]*) continue ;;
         esac
-
         value=$(awk -v n="$limit" '
             BEGIN {
-                if(n>0 && n<1099511627776)
-                    print int(n/1048576)
-                else
-                    print 0
+                if(n>0 && n<1099511627776) print int(n/1048576)
+                else print 0
             }
         ')
-
-        if [ "$value" -gt 0 ] &&
-           [ "$value" -lt "$result" ]; then
-
+        if [ "$value" -gt 0 ] && [ "$value" -lt "$result" ]; then
             result="$value"
         fi
     done
@@ -405,10 +360,7 @@ ko_memory() {
 }
 
 ko_swap_total() {
-    awk '/^SwapTotal:/{
-        print int($2/1024)
-        exit
-    }' /proc/meminfo
+    awk '/^SwapTotal:/{print int($2/1024); exit}' /proc/meminfo
 }
 
 ko_profile() {
@@ -419,31 +371,26 @@ ko_profile() {
         AR_MEM="24MiB"
         GO_GC=20
         GO_CPU=1
-
     elif [ "$MEM" -le 96 ]; then
         SB_MEM="22MiB"
         AR_MEM="28MiB"
         GO_GC=25
         GO_CPU=1
-
     elif [ "$MEM" -le 128 ]; then
         SB_MEM="28MiB"
         AR_MEM="32MiB"
         GO_GC=30
         GO_CPU=1
-
     elif [ "$MEM" -le 256 ]; then
         SB_MEM="48MiB"
         AR_MEM="48MiB"
         GO_GC=40
         GO_CPU=1
-
     elif [ "$MEM" -le 512 ]; then
         SB_MEM="96MiB"
         AR_MEM="64MiB"
         GO_GC=50
         GO_CPU=2
-
     else
         SB_MEM="160MiB"
         AR_MEM="96MiB"
@@ -456,6 +403,43 @@ ko_profile() {
     export GOMAXPROCS="$GO_CPU"
 }
 
+ko_apply_sysctl_pair() {
+    local key val out
+    key="$1"
+    val="$2"
+    out="$3"
+    if sysctl -w "$key=$val" >/dev/null 2>&1; then
+        printf '%s = %s\n' "$key" "$val" >> "$out"
+    fi
+}
+
+ko_lowmem_sysctl() {
+    local tmp
+    ko_have sysctl || return 0
+
+    mkdir -p /etc/sysctl.d 2>/dev/null || return 0
+    tmp="$W/lowmem.conf"
+    : > "$tmp"
+
+    ko_apply_sysctl_pair net.ipv6.bindv6only 0 "$tmp"
+    ko_apply_sysctl_pair vm.overcommit_memory 1 "$tmp"
+    ko_apply_sysctl_pair vm.vfs_cache_pressure 200 "$tmp"
+
+    if [ "$MEM" -le 128 ]; then
+        ko_apply_sysctl_pair net.core.rmem_max 262144 "$tmp"
+        ko_apply_sysctl_pair net.core.wmem_max 262144 "$tmp"
+        ko_apply_sysctl_pair net.ipv4.tcp_rmem "4096 32768 262144" "$tmp"
+        ko_apply_sysctl_pair net.ipv4.tcp_wmem "4096 32768 262144" "$tmp"
+    fi
+
+    if [ -s "$tmp" ]; then
+        chmod 644 "$tmp"
+        mv -f "$tmp" "$LOWMEM" 2>/dev/null || rm -f "$tmp"
+    else
+        rm -f "$tmp" "$LOWMEM" 2>/dev/null || true
+    fi
+}
+
 ko_memory_details() {
     local f name pid
 
@@ -463,7 +447,7 @@ ko_memory_details() {
 
     echo "可见内存上限 ${MEM} MiB"
     echo "Swap总量 $(ko_swap_total) MiB"
-    echo "核心内存软目标 $SB_MEM"
+    echo "核心内存软目标 $SB_MEM (GOGC=$GO_GC, GOMAXPROCS=$GO_CPU)"
 
     for f in \
         /sys/fs/cgroup/memory.current \
@@ -472,19 +456,16 @@ ko_memory_details() {
         /sys/fs/cgroup/memory.events
     do
         if [ -r "$f" ]; then
-            echo "$f"
+            echo "$f:"
             cat "$f"
         fi
     done
 
     for name in sing-box argo; do
         pid=$(ko_pid "$name" || true)
-
-        if [ -n "$pid" ] &&
-           [ -r "/proc/$pid/status" ]; then
-
+        if [ -n "$pid" ] && [ -r "/proc/$pid/status" ]; then
             awk -v name="$name" '/VmRSS:/{
-                printf "%s 实际RSS %.2f MiB\n",name,$2/1024
+                printf "%s 实际RSS %.2f MiB (PID %s)\n", name, $2/1024, "'"$pid"'"
             }' "/proc/$pid/status"
         fi
     done
@@ -494,44 +475,35 @@ ko_prepare_swap() {
     local available swap
 
     [ "${KO_SWAP:-auto}" != off ] || return 0
-
     [ "$MEM" -le 192 ] || return 0
 
     swap=$(ko_swap_total)
-
     [ "${swap:-0}" -lt 64 ] || return 0
 
     [ ! -e "$SWAP" ] || return 0
     [ ! -L "$SWAP" ] || return 0
 
-    if [ -f /.dockerenv ] ||
-       [ -f /run/.containerenv ] ||
-       [ -f /run/systemd/container ]; then
-
-        ko_yellow "容器环境，跳过自动创建Swap。"
+    if ko_is_container; then
+        ko_yellow "容器环境，跳过自动创建 Swap，使用低内存参数 ($SB_MEM) 保护。"
         return 0
     fi
 
     if [ -r /sys/fs/cgroup/memory.swap.max ] &&
-       [ "$(cat /sys/fs/cgroup/memory.swap.max)" = 0 ]; then
-
-        ko_yellow "当前容器禁止使用Swap。"
+       [ "$(cat /sys/fs/cgroup/memory.swap.max 2>/dev/null || true)" = 0 ]; then
+        ko_yellow "当前 cgroup 禁止使用 Swap，继续使用低内存参数保护。"
         return 0
     fi
 
     ko_have mkswap || return 0
     ko_have swapon || return 0
 
-    available=$(df -Pk / | awk 'NR==2{
-        print int($4/1024)
-    }')
-
+    available=$(df -Pk / | awk 'NR==2{print int($4/1024)}')
     if [ "${available:-0}" -lt 320 ]; then
-        ko_yellow "磁盘空间不足，跳过Swap。"
+        ko_yellow "磁盘可用空间不足 (${available:-0} MiB < 320 MiB)，跳过 Swap。"
         return 0
     fi
 
-    ko_yellow "尝试创建128MiB Swap..."
+    ko_yellow "检测到低内存 (${MEM} MiB)，尝试创建 128 MiB Swap..."
 
     if ! (set -C; : > "$SWAP") 2>/dev/null; then
         return 0
@@ -539,30 +511,20 @@ ko_prepare_swap() {
 
     chmod 600 "$SWAP"
 
-    if dd if=/dev/zero of="$SWAP" \
-        bs=65536 count=2048 2>/dev/null &&
+    if dd if=/dev/zero of="$SWAP" bs=65536 count=2048 2>/dev/null &&
        mkswap "$SWAP" >/dev/null 2>&1 &&
        swapon "$SWAP" >/dev/null 2>&1; then
 
         echo "$SWAP" > "$D/.swap-owned"
-
         if [ -f /etc/fstab ] && [ -w /etc/fstab ]; then
-
-            if ! awk -v p="$SWAP" '
-                $1==p {found=1}
-                END {exit !found}
-            ' /etc/fstab; then
-
-                printf '%s none swap sw 0 0 # ko-lite-v4\n' \
-                    "$SWAP" >> /etc/fstab
+            if ! awk -v p="$SWAP" '$1==p{found=1} END{exit !found}' /etc/fstab; then
+                printf '%s none swap sw 0 0 # ko-lite-v5\n' "$SWAP" >> /etc/fstab
             fi
         fi
-
-        ko_green "128MiB Swap已启用。"
-
+        ko_green "128 MiB Swap 已启用。"
     else
         rm -f "$SWAP"
-        ko_yellow "系统不支持创建Swap，继续使用低内存参数。"
+        ko_yellow "系统不支持挂载 Swap，继续使用低内存参数保护。"
     fi
 
     return 0
@@ -570,34 +532,28 @@ ko_prepare_swap() {
 
 ko_remove_swap() {
     [ -f "$D/.swap-owned" ] || return 0
-
     [ "$(cat "$D/.swap-owned")" = "$SWAP" ] || return 1
 
-    if awk -v p="$SWAP" '
-        $1==p {found=1}
-        END {exit !found}
-    ' /proc/swaps; then
-
+    if awk -v p="$SWAP" '$1==p{found=1} END{exit !found}' /proc/swaps; then
         if ! swapoff "$SWAP"; then
-            ko_yellow "Swap仍在使用，已保留。"
+            ko_yellow "Swap 仍在使用，已保留。"
             return 1
         fi
     fi
 
     if [ -f /etc/fstab ]; then
-        sed -i '/# ko-lite-v4$/d' /etc/fstab
+        sed -i '/# ko-lite-v[45]$/d' /etc/fstab 2>/dev/null || true
     fi
 
     rm -f "$SWAP" "$D/.swap-owned"
 }
 
 # ==============================================================
-# 依赖管理
+# 依赖管理（极简，不装 bash / openssl / lsof）
 # ==============================================================
 
 ko_apk_add() {
     local pkg repo rc
-
     pkg="$1"
     repo="$W/main.repositories"
 
@@ -615,17 +571,13 @@ ko_apk_add() {
     fi
 
     if [ -s "$repo" ]; then
-
-        if apk --no-cache \
-            --repositories-file "$repo" \
-            add "$pkg"; then
+        if apk --no-cache --repositories-file "$repo" add "$pkg"; then
             return 0
         else
             rc=$?
-
             if [ "$rc" = 137 ]; then
                 ko_memory_details
-                ko_die "APK进程被终止，退出码137。"
+                ko_die "APK 进程被系统终止 (OOM 退出码 137)。"
             fi
         fi
     fi
@@ -634,12 +586,10 @@ ko_apk_add() {
         return 0
     else
         rc=$?
-
         if [ "$rc" = 137 ]; then
             ko_memory_details
         fi
-
-        ko_die "安装 $pkg 失败，退出码 $rc"
+        return "$rc"
     fi
 }
 
@@ -658,86 +608,69 @@ ko_dependencies() {
     local missing pkg
 
     missing=""
-
-    if ! ko_have jq; then
-        missing="$missing jq"
-    fi
-
-    if ! ko_have curl; then
-        missing="$missing curl"
-    fi
-
-    if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
-        missing="$missing ca-certificates"
-    fi
-
-    if ! ko_have tar; then
-        missing="$missing tar"
-    fi
-
-    if ! ko_have gzip; then
-        missing="$missing gzip"
-    fi
-
+    ko_have jq || missing="$missing jq"
+    ko_have curl || missing="$missing curl"
+    [ -s /etc/ssl/certs/ca-certificates.crt ] || missing="$missing ca-certificates"
+    ko_have tar || missing="$missing tar"
+    ko_have gzip || missing="$missing gzip"
     if ! ko_have sha256sum || ! ko_have base64; then
         missing="$missing coreutils"
     fi
 
     if [ -n "$missing" ]; then
-
-        ko_yellow "需要安装依赖$missing"
+        ko_yellow "正在安装最小化依赖:$missing"
 
         if ko_have apk; then
-
             for pkg in $missing; do
-                ko_apk_add "$pkg"
+                ko_apk_add "$pkg" || ko_die "安装 $pkg 失败。"
             done
-
         elif ko_have apt-get; then
-
-            if ! find /var/lib/apt/lists \
-                -type f -name '*Packages*' \
-                -print -quit 2>/dev/null |
-                grep -q .; then
-
-                ko_apt update ||
-                    ko_die "APT索引更新失败。"
+            if ! find /var/lib/apt/lists -type f -name '*Packages*' -print -quit 2>/dev/null | grep -q .; then
+                ko_apt update || ko_die "APT 索引更新失败。"
             fi
-
             for pkg in $missing; do
-
-                if ! ko_apt install \
-                    -y --no-install-recommends "$pkg"; then
-
-                    ko_apt update ||
-                        ko_die "APT更新失败。"
-
-                    ko_apt install \
-                        -y --no-install-recommends "$pkg" ||
-                        ko_die "安装 $pkg 失败。"
+                if ! ko_apt install -y --no-install-recommends "$pkg"; then
+                    ko_apt update || ko_die "APT 更新失败。"
+                    ko_apt install -y --no-install-recommends "$pkg" || ko_die "安装 $pkg 失败。"
                 fi
             done
+        elif ko_have dnf; then
+            for pkg in $missing; do
+                dnf install -y "$pkg" || ko_die "安装 $pkg 失败。"
+            done
+        elif ko_have yum; then
+            for pkg in $missing; do
+                yum install -y "$pkg" || ko_die "安装 $pkg 失败。"
+            done
         else
-            ko_die "未识别的软件包管理器。"
+            ko_die "未识别的软件包管理器，请手动安装:$missing"
         fi
     fi
 
     for pkg in jq curl tar gzip sha256sum base64; do
-        ko_have "$pkg" || ko_die "缺少命令 $pkg"
+        ko_have "$pkg" || ko_die "缺少必要命令: $pkg"
     done
 
-    jq --version >/dev/null ||
-        ko_die "jq无法正常运行。"
-
-    curl --version >/dev/null ||
-        ko_die "curl无法正常运行。"
+    jq --version >/dev/null || ko_die "jq 无法正常运行。"
+    curl --version >/dev/null || ko_die "curl 无法正常运行。"
 
     ko_green "基础依赖检查通过。"
 }
 
 # ==============================================================
-# 官方核心下载
+# 官方核心与 cloudflared 下载（支持可选镜像 + 强制 SHA256 校验）
 # ==============================================================
+
+ko_github_url() {
+    local raw prefix
+    raw="$1"
+    if [ -n "$GH_PROXY" ]; then
+        prefix="${GH_PROXY%/}/"
+        printf '%s%s\n' "$prefix" "$raw"
+    else
+        printf '%s\n' "$raw"
+    fi
+}
 
 ko_download() {
     curl -fsSL \
@@ -754,14 +687,13 @@ ko_verify_hash() {
 
     want=$(printf '%s' "$2" | tr 'A-F' 'a-f')
 
-    printf '%s\n' "$want" |
-        grep -Eq '^[a-f0-9]{64}$' ||
-        ko_die "缺少有效的SHA256摘要。"
+    printf '%s\n' "$want" | grep -Eq '^[a-f0-9]{64}$' ||
+        ko_die "缺少有效的 SHA256 摘要，拒绝执行未校验文件。"
 
     got=$(sha256sum "$1" | awk '{print $1}')
 
     [ "$got" = "$want" ] ||
-        ko_die "SHA256校验失败，拒绝执行下载文件。"
+        ko_die "SHA256 校验失败 (期望 $want，实际 $got)，拒绝执行下载文件。"
 }
 
 ko_release_info() {
@@ -770,202 +702,143 @@ ko_release_info() {
     repo="$1"
     tag="$2"
     name="$3"
-
     api="$X/release.json"
 
     ko_download \
         "https://api.github.com/repos/$repo/releases/$tag" \
         "$api" ||
-        ko_die "无法获取GitHub发行清单。"
+        ko_die "无法获取 GitHub 发行清单 ($repo/$tag)。若网络受限，可配置 DNS64/代理或设置 KO_GH_PROXY。"
 
     ASSET_URL=$(jq -r --arg n "$name" '
-        .assets[] |
-        select(.name==$n) |
-        .browser_download_url
+        .assets[] | select(.name==$n) | .browser_download_url
     ' "$api")
 
     ASSET_HASH=$(jq -r --arg n "$name" '
-        .assets[] |
-        select(.name==$n) |
-        .digest // empty
+        .assets[] | select(.name==$n) | .digest // empty
     ' "$api")
-
     ASSET_HASH="${ASSET_HASH#sha256:}"
 
     case "$ASSET_URL" in
-        "https://github.com/$repo/releases/download/"*)
-            ;;
-        *)
-            ko_die "没有找到对应的官方发行文件 $name"
-            ;;
+        "https://github.com/$repo/releases/download/"*) ;;
+        *) ko_die "未找到官方发行文件: $name" ;;
     esac
 
     rm -f "$api"
 }
 
 ko_core_download() {
-    local arch ver variant base file free rc
+    local arch ver variant base file free rc dl_url
 
-    arch=$(ko_arch) || ko_die "不支持当前CPU架构。"
+    arch=$(ko_arch) || ko_die "不支持当前 CPU 架构: $(uname -m)"
 
     ver="${KO_SB_VERSION:-$DEFAULT_VERSION}"
     ver="${ver#v}"
 
-    printf '%s\n' "$ver" |
-        grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' ||
-        ko_die "核心版本号无效。"
+    printf '%s\n' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' ||
+        ko_die "核心版本号无效: $ver"
 
     variant=""
-
     if [ -f /etc/alpine-release ]; then
         case "$arch" in
-            amd64|arm64|386|armv7)
-                variant="-musl"
-                ;;
+            amd64|arm64|386|armv7) variant="-musl" ;;
         esac
     fi
 
     base="sing-box-${ver}-linux-${arch}${variant}"
     file="${base}.tar.gz"
 
-    free=$(df -Pk "$L" | awk 'NR==2{
-        print int($4/1024)
-    }')
-
+    free=$(df -Pk "$L" | awk 'NR==2{print int($4/1024)}')
     if [ "${free:-0}" -lt 150 ]; then
-        ko_die "核心安装目录可用磁盘不足150MiB。"
+        ko_die "核心安装目录可用磁盘不足 150 MiB (当前 ${free:-0} MiB)。"
     fi
 
     ASSET_URL="https://github.com/SagerNet/sing-box/releases/download/v${ver}/${file}"
-
     ASSET_HASH=""
 
     case "$file" in
-
         sing-box-1.14.9-linux-amd64-musl.tar.gz)
             ASSET_HASH="c2fb424dcdea87e0e17df60dfc87d42bed3e729c8b5ef01d3343c26ac3509f71"
             ;;
-
         sing-box-1.14.9-linux-amd64.tar.gz)
             ASSET_HASH="24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33"
             ;;
-
         sing-box-1.14.9-linux-arm64-musl.tar.gz)
             ASSET_HASH="798cc2578d0dc756e7f0326dad9c9ec50dcfe9257cbfcda3c2cb09899e66ed06"
             ;;
-
         sing-box-1.14.9-linux-arm64.tar.gz)
             ASSET_HASH="4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505"
             ;;
-
         *)
-            ko_release_info \
-                SagerNet/sing-box \
-                "tags/v$ver" \
-                "$file"
+            ko_release_info SagerNet/sing-box "tags/v$ver" "$file"
             ;;
     esac
 
-    ko_cyan "系统 $(ko_os)"
-    ko_cyan "内存 ${MEM}MiB"
-    ko_yellow "正在下载 $file"
+    dl_url=$(ko_github_url "$ASSET_URL")
 
-    ko_download "$ASSET_URL" "$X/core.tar.gz" ||
-        ko_die "下载sing-box核心失败。"
+    ko_cyan "系统: $(ko_os) | 架构: $arch | 内存: ${MEM} MiB"
+    ko_yellow "正在下载官方核心 $file ..."
+
+    ko_download "$dl_url" "$X/core.tar.gz" ||
+        ko_die "下载 sing-box 核心失败。若无法直连 GitHub，可 export KO_GH_PROXY=https://镜像域名 后重试。"
 
     ko_verify_hash "$X/core.tar.gz" "$ASSET_HASH"
+    ko_green "核心 SHA256 校验通过。"
 
-    ko_green "核心SHA256校验通过。"
-
-    tar -xzf "$X/core.tar.gz" \
-        -C "$X" "$base/sing-box" ||
+    tar -xzf "$X/core.tar.gz" -C "$X" "$base/sing-box" ||
         ko_die "核心解压失败。"
 
     rm -f "$X/core.tar.gz"
-
     mv "$X/$base/sing-box" "$X/core.new"
-
     rmdir "$X/$base" 2>/dev/null || true
 
-    [ -s "$X/core.new" ] ||
-        ko_die "解压后的核心为空。"
-
+    [ -s "$X/core.new" ] || ko_die "解压后的核心文件为空。"
     chmod 700 "$X/core.new"
 
-    ko_yellow "正在执行核心运行检查..."
-
+    ko_yellow "正在执行核心可执行性检查..."
     if "$X/core.new" version; then
-        ko_green "sing-box核心运行检查通过。"
+        ko_green "sing-box 核心运行检查通过。"
     else
         rc=$?
-
         ko_red "核心执行失败，退出码 $rc"
-
         case "$rc" in
-            126)
-                ko_yellow "请检查文件系统执行权限。"
-                ;;
-            127)
-                ko_yellow "请检查动态加载器与运行库。"
-                ;;
-            132)
-                ko_yellow "请检查CPU指令集兼容性。"
-                ;;
-            137)
-                ko_yellow "进程被SIGKILL终止，请检查OOM记录。"
-                ;;
-            139)
-                ko_yellow "核心发生段错误。"
-                ;;
+            126) ko_yellow "请检查文件系统是否挂载了 noexec。" ;;
+            127) ko_yellow "请检查动态加载器或运行库（Alpine 需 musl 版）。" ;;
+            132) ko_yellow "请检查 CPU 指令集兼容性。" ;;
+            137) ko_yellow "进程被 SIGKILL 终止，请检查内存 OOM 限制。" ;;
+            139) ko_yellow "核心发生段错误。" ;;
         esac
-
         ko_memory_details
-
         df -h "$L" || true
-
-        ko_die "核心检查失败，已停止安装。"
+        ko_die "核心检查失败，已中止安装。"
     fi
 
     CORE="$X/core.new"
 }
 
 ko_argo_download() {
-    local arch file
+    local arch file dl_url
 
-    if [ -x "$ARGO" ]; then
-        return 0
-    fi
+    [ ! -x "$ARGO" ] || return 0
+    [ ! -x "$X/argo.new" ] || return 0
 
-    if [ -x "$X/argo.new" ]; then
-        return 0
-    fi
-
-    arch=$(ko_arch) || ko_die "不支持当前CPU架构。"
-
-    if [ "$arch" = armv7 ]; then
-        arch=arm
-    fi
-
+    arch=$(ko_arch) || ko_die "不支持当前 CPU 架构。"
+    [ "$arch" = armv7 ] && arch=arm
     file="cloudflared-linux-$arch"
 
-    ko_yellow "正在获取官方cloudflared..."
-
+    ko_yellow "正在获取官方 cloudflared ($file)..."
     ko_release_info cloudflare/cloudflared latest "$file"
 
-    ko_download "$ASSET_URL" "$X/argo.new" ||
-        ko_die "cloudflared下载失败。"
-
+    dl_url=$(ko_github_url "$ASSET_URL")
+    ko_download "$dl_url" "$X/argo.new" || ko_die "cloudflared 下载失败。"
     ko_verify_hash "$X/argo.new" "$ASSET_HASH"
 
     chmod 700 "$X/argo.new"
-
-    GOMEMLIMIT="$AR_MEM" \
-        "$X/argo.new" --version ||
-        ko_die "cloudflared执行失败。"
+    GOMEMLIMIT="$AR_MEM" "$X/argo.new" --version || ko_die "cloudflared 执行失败。"
+    ko_green "cloudflared SHA256 校验与运行检查通过。"
 }
 
 # ==============================================================
-# JSON状态管理
+# JSON 单一真相源状态管理
 # ==============================================================
 
 ko_get() {
@@ -973,34 +846,22 @@ ko_get() {
 }
 
 ko_update() {
-    jq "$@" "$S" > "$W/state.next" ||
-        ko_die "更新临时配置失败。"
-
-    [ -s "$W/state.next" ] ||
-        ko_die "生成了空配置。"
-
+    jq "$@" "$S" > "$W/state.next" || ko_die "更新临时配置失败。"
+    [ -s "$W/state.next" ] || ko_die "生成了空配置。"
     chmod 600 "$W/state.next"
-
     mv -f "$W/state.next" "$S"
 }
 
 ko_secret_update() {
     printf '%s' "$1" > "$W/value.secret"
-
-    ko_update \
-        --rawfile value "$W/value.secret" \
-        "$2"
-
+    ko_update --rawfile value "$W/value.secret" "$2"
     rm -f "$W/value.secret"
 }
 
 ko_new_state() {
     local uuid
-
     uuid=$(ko_uuid)
-
-    ko_valid_uuid "$uuid" ||
-        ko_die "UUID生成失败。"
+    ko_valid_uuid "$uuid" || ko_die "UUID 生成失败。"
 
     printf '%s' "$uuid" > "$W/uuid"
 
@@ -1009,76 +870,61 @@ ko_new_state() {
         --arg sni "$SNI_DEFAULT" \
         --arg cf "$CF_DEFAULT" \
         --arg cp "$CF_PORT" '
-
         {
-            schema:4,
-            running:true,
-            uuid:$id,
-            sni:$sni,
-
-            mode:"v4",
-            listen:"0.0.0.0",
-
-            nodes:[],
-            region:"",
-
-            ports:{},
-            saved:{},
-
-            keys:{},
-            pem:{},
-
-            any:{
-                mode:"reality",
-                sni:$sni,
-                sid:"",
-                cert:"",
-                key:""
+            schema: 5,
+            running: true,
+            uuid: $id,
+            sni: $sni,
+            mode: "v4",
+            listen: "0.0.0.0",
+            nodes: [],
+            region: "",
+            ports: {},
+            saved: {},
+            keys: {},
+            pem: {},
+            any: {
+                mode: "reality",
+                sni: $sni,
+                sid: "",
+                cert: "",
+                key: ""
             },
-
-            socks:{
-                user:"",
-                pass:""
+            socks: {
+                user: "",
+                pass: ""
             },
-
-            ss:{
-                method:"2022-blake3-aes-128-gcm",
-                key:""
+            ss: {
+                method: "2022-blake3-aes-128-gcm",
+                key: ""
             },
-
-            argo:{
-                running:true,
-                domain:"",
-                token:"",
-                cf:$cf,
-                port:$cp
+            argo: {
+                running: true,
+                domain: "",
+                token: "",
+                cf: $cf,
+                port: $cp
             },
-
-            dns:{
-                servers:[
+            dns: {
+                servers: [
                     {
-                        type:"local",
-                        tag:"local"
+                        type: "local",
+                        tag: "local"
                     }
                 ],
-                strategy:"prefer_ipv4"
+                strategy: "prefer_ipv4"
             },
-
-            jump:null,
-
-            warp:null,
-            rules:[]
+            jump: null,
+            warp: null,
+            rules: []
         }
-
     ' > "$S"
 
     rm -f "$W/uuid"
 }
 
 ko_has_protocol() {
-    jq -e --arg n "$1" '
-        .ports[$n]!=null
-    ' "$S" >/dev/null 2>&1
+    jq -e --arg n "$1" '.ports[$n]!=null' "$S" >/dev/null 2>&1
 }
 
 ko_tag() {
@@ -1098,45 +944,45 @@ ko_transport() {
     case "$1" in
         3|4) echo udp ;;
         6|7) echo both ;;
-        *) echo tcp ;;
+        *)   echo tcp ;;
+    esac
+}
+
+ko_anytls_label() {
+    local file mode
+    file="${1:-$S}"
+    [ -s "$file" ] || return 0
+    mode=$(jq -r '.any.mode // "reality"' "$file" 2>/dev/null || echo reality)
+    case "$mode" in
+        reality)    echo "Reality 强伪装" ;;
+        cert)       echo "真实域名证书" ;;
+        selfsigned) echo "自签证书-易被风控" ;;
+        *)          echo "$mode" ;;
     esac
 }
 
 # ==============================================================
-# 密钥与自签名证书
-# 使用sing-box内置命令，不安装openssl
+# 密钥与自签名证书（使用 sing-box 内置命令，免装 openssl）
 # ==============================================================
 
 ko_reality_keys() {
-    if jq -e '
-        (.keys.private//"")!="" and
-        (.keys.public//"")!=""
-    ' "$S" >/dev/null; then
+    if jq -e '(.keys.private//"")!="" and (.keys.public//"")!=""' "$S" >/dev/null; then
         return 0
     fi
 
     "$CORE" generate reality-keypair > "$W/reality.keys" ||
-        ko_die "生成Reality密钥失败。"
+        ko_die "生成 Reality 密钥失败。"
 
-    awk '/PrivateKey:/{
-        printf "%s",$2
-    }' "$W/reality.keys" > "$W/private"
+    awk '/PrivateKey:/{printf "%s",$2}' "$W/reality.keys" > "$W/private"
+    awk '/PublicKey:/{printf "%s",$2}' "$W/reality.keys" > "$W/public"
 
-    awk '/PublicKey:/{
-        printf "%s",$2
-    }' "$W/reality.keys" > "$W/public"
-
-    [ -s "$W/private" ] &&
-    [ -s "$W/public" ] ||
-        ko_die "Reality密钥解析失败。"
+    [ -s "$W/private" ] && [ -s "$W/public" ] ||
+        ko_die "Reality 密钥解析失败。"
 
     ko_update \
         --rawfile priv "$W/private" \
         --rawfile pub "$W/public" '
-        .keys={
-            private:$priv,
-            public:$pub
-        }
+        .keys={private:$priv, public:$pub}
     '
 
     rm -f "$W/private" "$W/public" "$W/reality.keys"
@@ -1145,18 +991,13 @@ ko_reality_keys() {
 ko_tls_certificate() {
     local fingerprint
 
-    if jq -e '
-        (.pem.cert//"")!="" and
-        (.pem.key//"")!="" and
-        (.pem.pin//"")!=""
-    ' "$S" >/dev/null; then
+    if jq -e '(.pem.cert//"")!="" and (.pem.key//"")!="" and (.pem.pin//"")!=""' "$S" >/dev/null; then
         return 0
     fi
 
-    ko_yellow "使用sing-box内置功能生成TLS证书..."
+    ko_yellow "使用 sing-box 内置功能生成自签名 TLS 证书..."
 
-    "$CORE" generate tls-keypair \
-        --months 120 bing.com > "$W/tls.pem" ||
+    "$CORE" generate tls-keypair --months 120 bing.com > "$W/tls.pem" ||
         ko_die "核心内置证书生成失败。"
 
     awk '
@@ -1171,53 +1012,33 @@ ko_tls_certificate() {
         /^-----END CERTIFICATE-----/ {active=0}
     ' "$W/tls.pem" > "$W/tls.crt"
 
-    [ -s "$W/tls.key" ] &&
-    [ -s "$W/tls.crt" ] ||
-        ko_die "无法解析内置TLS证书。"
+    [ -s "$W/tls.key" ] && [ -s "$W/tls.crt" ] ||
+        ko_die "无法解析内置 TLS 证书。"
 
-    awk '
-        !/^-----/ && NF {
-            print
-        }
-    ' "$W/tls.crt" > "$W/tls.b64"
+    awk '!/^-----/ && NF {print}' "$W/tls.crt" > "$W/tls.b64"
+    base64 -d < "$W/tls.b64" > "$W/tls.der" || ko_die "证书 DER 转换失败。"
+    [ -s "$W/tls.der" ] || ko_die "证书 DER 文件为空。"
 
-    base64 -d < "$W/tls.b64" > "$W/tls.der" ||
-        ko_die "证书DER转换失败。"
-
-    [ -s "$W/tls.der" ] ||
-        ko_die "证书DER文件为空。"
-
-    fingerprint=$(sha256sum "$W/tls.der" |
-        awk '
-            {
-                s=toupper($1)
-                for(i=1;i<=length(s);i+=2){
-                    if(i>1) printf "%%3A"
-                    printf "%s",substr(s,i,2)
-                }
+    fingerprint=$(sha256sum "$W/tls.der" | awk '
+        {
+            s=toupper($1)
+            for(i=1;i<=length(s);i+=2){
+                if(i>1) printf "%%3A"
+                printf "%s",substr(s,i,2)
             }
-        ')
+        }
+    ')
 
-    [ -n "$fingerprint" ] ||
-        ko_die "证书指纹生成失败。"
+    [ -n "$fingerprint" ] || ko_die "证书指纹生成失败。"
 
     ko_update \
         --rawfile cert "$W/tls.crt" \
         --rawfile key "$W/tls.key" \
         --arg pin "$fingerprint" '
-        .pem={
-            cert:$cert,
-            key:$key,
-            pin:$pin
-        }
+        .pem={cert:$cert, key:$key, pin:$pin}
     '
 
-    rm -f \
-        "$W/tls.pem" \
-        "$W/tls.key" \
-        "$W/tls.crt" \
-        "$W/tls.der" \
-        "$W/tls.b64"
+    rm -f "$W/tls.pem" "$W/tls.key" "$W/tls.crt" "$W/tls.der" "$W/tls.b64"
 }
 
 ko_prepare_keys() {
@@ -1231,17 +1052,12 @@ ko_prepare_keys() {
 
     if ko_has_protocol 5; then
         case "$(ko_get '.any.mode')" in
-            reality)
-                ko_reality_keys
-                ;;
-            selfsigned)
-                ko_tls_certificate
-                ;;
+            reality)    ko_reality_keys ;;
+            selfsigned) ko_tls_certificate ;;
         esac
     fi
 
-    if ko_has_protocol 2 &&
-       [ "$(ko_get '.argo.running')" = true ]; then
+    if ko_has_protocol 2 && [ "$(ko_get '.argo.running')" = true ]; then
         ko_argo_download
     fi
 
@@ -1249,76 +1065,68 @@ ko_prepare_keys() {
 }
 
 # ==============================================================
-# IP检测及地区识别
+# 公网 IP 检测与多源投票 GeoIP 地区识别
 # ==============================================================
+
+ko_is_public_ipv4() {
+    ko_ipv4 "$1" || return 1
+    awk -v ip="$1" '
+        BEGIN {
+            split(ip,a,".")
+            o1=a[1]+0; o2=a[2]+0
+            if(o1==0 || o1==10 || o1==127 || o1>=224) exit 1
+            if(o1==169 && o2==254) exit 1
+            if(o1==172 && o2>=16 && o2<=31) exit 1
+            if(o1==192 && o2==168) exit 1
+            if(o1==100 && o2>=64 && o2<=127) exit 1
+            exit 0
+        }
+    '
+}
+
+ko_is_public_ipv6() {
+    local low
+    ko_ipv6 "$1" || return 1
+    low=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+    case "$low" in
+        ::|::1|fe8*|fe9*|fea*|feb*|fc*|fd*|ff*) return 1 ;;
+    esac
+    return 0
+}
 
 ko_detect_ip() {
     local family urls url ip
-
     family="$1"
 
     if [ "$family" = 4 ]; then
-        urls="
-https://api.ipify.org
-https://ipv4.icanhazip.com
-https://ip.sb
-https://ifconfig.me
-"
+        urls="https://api.ipify.org https://ipv4.icanhazip.com https://ip.sb https://ifconfig.me"
     else
-        urls="
-https://api64.ipify.org
-https://ipv6.icanhazip.com
-https://ip.sb
-https://ifconfig.me
-"
+        urls="https://api64.ipify.org https://ipv6.icanhazip.com https://ip.sb https://ifconfig.me"
     fi
 
     for url in $urls; do
-
-        ip=$(curl "-$family" -fsS \
-            --connect-timeout 2 \
-            --max-time 3 \
-            "$url" 2>/dev/null |
+        ip=$(curl "-$family" -fsS --connect-timeout 2 --max-time 3 "$url" 2>/dev/null |
             tr -d ' \r\n\t' || true)
-
         if [ "$family" = 4 ]; then
-            ko_ipv4 "$ip" || continue
-
-            case "$ip" in
-                0.*|10.*|127.*|192.168.*|169.254.*)
-                    continue
-                    ;;
-            esac
+            ko_is_public_ipv4 "$ip" || continue
         else
-            ko_ipv6 "$ip" || continue
-
-            case "$ip" in
-                ::|::1|fe8*|fe9*|fea*|feb*|fc*|fd*|ff*)
-                    continue
-                    ;;
-            esac
+            ko_is_public_ipv6 "$ip" || continue
         fi
-
         printf '%s\n' "$ip"
         return 0
     done
-
     return 1
 }
 
 ko_country() {
     local ip a b c d result resolved
-
     ip="$1"
 
     if ! ko_ip "$ip"; then
         resolved=""
-
         if ko_have getent; then
-            resolved=$(getent hosts "$ip" 2>/dev/null |
-                awk 'NR==1{print $1}' || true)
+            resolved=$(getent hosts "$ip" 2>/dev/null | awk 'NR==1{print $1}' || true)
         fi
-
         if ko_ip "$resolved"; then
             ip="$resolved"
         else
@@ -1327,116 +1135,84 @@ ko_country() {
         fi
     fi
 
-    case "$ip" in
-        127.*|10.*|192.168.*|169.254.*|::1|fc*|fd*|fe80:*)
-            echo Node
-            return 0
-            ;;
-    esac
+    if ! ko_is_public_ipv4 "$ip" && ! ko_is_public_ipv6 "$ip"; then
+        echo Node
+        return 0
+    fi
 
-    a=$(curl -fsS --max-time 3 \
-        "https://ipinfo.io/$ip/country" 2>/dev/null |
-        tr -d ' \r\n' || true)
+    a=$(curl -fsS --connect-timeout 2 --max-time 3 \
+        "https://ipinfo.io/$ip/country" 2>/dev/null | tr -d ' \r\n' || true)
+    b=$(curl -fsS --connect-timeout 2 --max-time 3 \
+        "http://ip-api.com/line/$ip?fields=countryCode" 2>/dev/null | tr -d ' \r\n' || true)
 
-    b=$(curl -fsS --max-time 3 \
-        "http://ip-api.com/line/$ip?fields=countryCode" \
-        2>/dev/null |
-        tr -d ' \r\n' || true)
-
-    if [ -n "$a" ] &&
-       [ "$a" = "$b" ] &&
+    if [ -n "$a" ] && [ "$a" = "$b" ] &&
        printf '%s\n' "$a" | grep -Eq '^[A-Za-z]{2}$'; then
-
         printf '%s\n' "$a" | tr 'a-z' 'A-Z'
         return 0
     fi
 
-    c=$(curl -fsS --max-time 3 \
+    c=$(curl -fsS --connect-timeout 2 --max-time 3 \
         "https://ipwho.is/$ip" 2>/dev/null |
-        jq -r 'select(.success==true) |
-            .country_code // empty' 2>/dev/null || true)
-
-    d=$(curl -fsS --max-time 3 \
+        jq -r 'select(.success==true) | .country_code // empty' 2>/dev/null || true)
+    d=$(curl -fsS --connect-timeout 2 --max-time 3 \
         -H 'User-Agent: Mozilla/5.0' \
         "https://api.ip.sb/geoip/$ip" 2>/dev/null |
         jq -r '.country_code // empty' 2>/dev/null || true)
 
-    result=$(printf '%s\n' "$a" "$b" "$c" "$d" |
-        awk '
-            /^[a-zA-Z][a-zA-Z]$/ {
-                c=toupper($0)
-                if(!(c in count)) order[++n]=c
-                count[c]++
-            }
-            END {
-                best=0
-                for(i=1;i<=n;i++){
-                    c=order[i]
-                    if(count[c]>best){
-                        best=count[c]
-                        winner=c
-                    }
+    result=$(printf '%s\n' "$a" "$b" "$c" "$d" | awk '
+        /^[a-zA-Z][a-zA-Z]$/ {
+            c=toupper($0)
+            if(!(c in count)) order[++n]=c
+            count[c]++
+        }
+        END {
+            best=0
+            for(i=1;i<=n;i++){
+                c=order[i]
+                if(count[c]>best){
+                    best=count[c]
+                    winner=c
                 }
-                print winner
             }
-        ')
+            print winner
+        }
+    ')
 
     echo "${result:-Node}"
 }
 
 ko_add_address() {
     local host stack region
-
     host="$1"
     stack="$2"
-
     region=$(ko_country "$host")
 
     ko_update \
         --arg host "$host" \
         --arg stack "$stack" \
         --arg region "$region" '
-        .nodes+=[
-            {
-                host:$host,
-                stack:$stack,
-                region:$region
-            }
-        ]
+        .nodes+=[{host:$host, stack:$stack, region:$region}]
     '
 }
 
 ko_refresh_regions() {
     local host region index
-
     jq -r '.nodes[].host' "$S" > "$W/addresses"
-
     index=0
-
     while IFS= read -r host; do
-
         region=$(ko_country "$host")
-
-        ko_update \
-            --argjson i "$index" \
-            --arg cc "$region" '
-            .nodes[$i].region=$cc
-        '
-
+        ko_update --argjson i "$index" --arg cc "$region" '.nodes[$i].region=$cc'
         index=$((index+1))
-
     done < "$W/addresses"
-
     ko_update '.region=""'
 }
 
 ko_network() {
     local v4 v6 mode listen choice x strategy
 
-    ko_yellow "正在检测IPv4和IPv6地址..."
+    ko_yellow "正在检测服务器公网 IPv4 和 IPv6 地址..."
 
     v4=$(ko_detect_ip 4 || true)
-
     v6=""
     listen="0.0.0.0"
 
@@ -1446,193 +1222,127 @@ ko_network() {
     fi
 
     echo
-
     ko_green "=== 设置入站网络模式 ==="
-
-    echo "IPv4 ${v4:-未检测到}"
-    echo "IPv6 ${v6:-未检测到}"
-
+    echo "IPv4: ${v4:-未检测到}"
+    echo "IPv6: ${v6:-未检测到}"
+    [ "$listen" = "0.0.0.0" ] && ko_yellow "提示: 内核未启用 IPv6，服务端监听将使用 0.0.0.0"
     ko_line
+    echo "1. 纯 IPv4 模式"
+    echo "2. 纯 IPv6 模式"
+    echo "3. 双栈模式，自动适配（默认）"
+    echo "4. 自定义节点 IP 或域名"
 
-    echo "1. IPv4模式"
-    echo "2. IPv6模式"
-    echo "3. 双栈模式，自动适配"
-    echo "4. 自定义节点IP或域名"
-
-    ko_ask "请选择网络模式，默认3 > "
-
+    ko_ask "请选择网络模式，默认 3 > "
     choice="${ANSWER:-3}"
 
     ko_update '.nodes=[]'
 
     case "$choice" in
-
         1)
-            ko_ask "节点IPv4地址，默认 ${v4:-手动输入} > "
-
+            ko_ask "节点 IPv4 地址，默认 ${v4:-手动输入} > "
             v4="${ANSWER:-$v4}"
-
-            ko_ipv4 "$v4" ||
-                ko_die "IPv4地址格式错误。"
-
+            ko_ipv4 "$v4" || ko_die "IPv4 地址格式错误。"
             mode=v4
             listen="0.0.0.0"
-
             ko_add_address "$v4" V4
             ;;
-
         2)
-            ko_ipv6_enabled ||
-                ko_die "系统没有启用IPv6。"
-
-            ko_ask "节点IPv6地址，默认 ${v6:-手动输入} > "
-
+            ko_ipv6_enabled || ko_die "当前系统内核未启用 IPv6。"
+            ko_ask "节点 IPv6 地址，默认 ${v6:-手动输入} > "
             v6=$(ko_strip_ip "${ANSWER:-$v6}")
-
-            ko_ipv6 "$v6" ||
-                ko_die "IPv6地址格式错误。"
-
+            ko_ipv6 "$v6" || ko_die "IPv6 地址格式错误。"
             mode=v6
             listen="::"
-
             ko_add_address "$v6" V6
             ;;
-
         3)
             if [ -n "$v4" ]; then
-
-                ko_ask "节点IPv4地址，默认 $v4 > "
-
+                ko_ask "节点 IPv4 地址，默认 $v4 > "
                 v4="${ANSWER:-$v4}"
-
-                ko_ipv4 "$v4" ||
-                    ko_die "IPv4地址格式错误。"
-
+                ko_ipv4 "$v4" || ko_die "IPv4 地址格式错误。"
                 ko_add_address "$v4" V4
             fi
-
             if [ -n "$v6" ]; then
-
-                ko_ask "节点IPv6地址，默认 $v6 > "
-
+                ko_ask "节点 IPv6 地址，默认 $v6 > "
                 v6=$(ko_strip_ip "${ANSWER:-$v6}")
-
-                ko_ipv6 "$v6" ||
-                    ko_die "IPv6地址格式错误。"
-
+                ko_ipv6 "$v6" || ko_die "IPv6 地址格式错误。"
                 ko_add_address "$v6" V6
             fi
-
             if [ -n "$v4" ] && [ -n "$v6" ]; then
                 mode=dual
-
             elif [ -n "$v4" ]; then
                 mode=v4
-
             elif [ -n "$v6" ]; then
                 mode=v6
-
             else
-                ko_ask "自动识别失败，请输入节点IP或域名 > "
-
+                ko_ask "自动识别失败，请输入节点 IP 或域名 > "
                 x=$(ko_strip_ip "$ANSWER")
-
-                ko_ip "$x" || ko_host "$x" ||
-                    ko_die "节点地址格式无效。"
-
+                ko_ip "$x" || ko_host "$x" || ko_die "节点地址格式无效。"
                 mode=custom
-
                 case "$x" in
                     *:*) ko_add_address "$x" V6 ;;
-                    *) ko_add_address "$x" V4 ;;
+                    *)   ko_add_address "$x" V4 ;;
                 esac
             fi
             ;;
-
         4)
-            ko_ask "自定义节点IP或域名，默认 ${v4:-$v6} > "
-
+            ko_ask "自定义节点 IP 或域名，默认 ${v4:-$v6} > "
             x=$(ko_strip_ip "${ANSWER:-${v4:-$v6}}")
-
-            ko_ip "$x" || ko_host "$x" ||
-                ko_die "节点地址无效。"
-
+            ko_ip "$x" || ko_host "$x" || ko_die "节点地址无效。"
             mode=custom
-
             case "$x" in
                 *:*) ko_add_address "$x" V6 ;;
-                *) ko_add_address "$x" V4 ;;
+                *)   ko_add_address "$x" V4 ;;
             esac
             ;;
-
         *)
             ko_die "无效的网络模式。"
             ;;
     esac
 
     strategy=prefer_ipv4
-
-    if [ "$mode" = v6 ]; then
-        strategy=prefer_ipv6
-    fi
+    [ "$mode" = v6 ] && strategy=prefer_ipv6
 
     ko_update \
         --arg mode "$mode" \
         --arg listen "$listen" \
         --arg strategy "$strategy" '
-        .mode=$mode |
-        .listen=$listen |
-        .dns.strategy=$strategy
+        .mode=$mode | .listen=$listen | .dns.strategy=$strategy
     '
 }
 
 # ==============================================================
-# 端口检测
+# 纯内核 /proc/net 端口占用检测（零外部依赖，支持 TCP/UDP 复用）
 # ==============================================================
 
 ko_listening() {
     local p hex files file
-
     p="$1"
-
     hex=$(printf '%04X' "$p")
 
     case "$2" in
-        tcp)
-            files="/proc/net/tcp /proc/net/tcp6"
-            ;;
-        udp)
-            files="/proc/net/udp /proc/net/udp6"
-            ;;
-        *)
-            files="/proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6"
-            ;;
+        tcp) files="/proc/net/tcp /proc/net/tcp6" ;;
+        udp) files="/proc/net/udp /proc/net/udp6" ;;
+        *)   files="/proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6" ;;
     esac
 
     for file in $files; do
         [ -r "$file" ] || continue
-
         if awk -v p="$hex" '
             NR>1 {
                 split($2,a,":")
-                if(a[2]==p &&
-                   (FILENAME~/udp/ || $4=="0A"))
-                    found=1
+                if(a[2]==p && (FILENAME~/udp/ || $4=="0A")) found=1
             }
-            END {
-                exit !found
-            }
+            END { exit !found }
         ' "$file"; then
             return 0
         fi
     done
-
     return 1
 }
 
 ko_port_conflict() {
     local file number proto port
-
     file="$1"
     number="$2"
     proto="$3"
@@ -1644,93 +1354,62 @@ ko_port_conflict() {
         --arg n "$number" \
         --arg trans "$proto" \
         --argjson port "$port" '
-
         def transport($k):
             if $k=="3" or $k=="4" then "udp"
             elif $k=="6" or $k=="7" then "both"
             else "tcp"
             end;
-
-        .ports |
-        to_entries |
-        any(.[];
-
-            .key!=$n and
-            .value==$port and
-            (
-                $trans=="both" or
-                transport(.key)=="both" or
-                transport(.key)==$trans
-            )
+        .ports | to_entries | any(.[];
+            .key!=$n and .value==$port and
+            ($trans=="both" or transport(.key)=="both" or transport(.key)==$trans)
         )
-
     ' "$file" >/dev/null 2>&1
 }
 
 ko_choose_port() {
     local n default trans tag p
-
     n="$1"
     default="$2"
-
     trans=$(ko_transport "$n")
     tag=$(ko_tag "$n")
 
     while :; do
-
-        ko_ask "$tag 监听端口，默认 $default > "
-
+        ko_ask "$tag ($trans) 监听端口，默认 $default > "
         p="${ANSWER:-$default}"
 
         if ! ko_valid_port "$p"; then
-            ko_yellow "请输入1-65535之间的端口。"
+            ko_yellow "请输入 1-65535 之间的端口。"
             continue
         fi
 
         p=$(awk -v n="$p" 'BEGIN{print n+0}')
 
         if ko_port_conflict "$S" "$n" "$trans" "$p"; then
-            ko_yellow "端口与其他节点协议冲突。"
+            ko_yellow "端口与其他同传输层节点协议冲突。"
             default=$(ko_random_port)
             continue
         fi
 
         if ko_listening "$p" "$trans"; then
-
-            if ! ko_port_conflict \
-                "$STATE" none "$trans" "$p"; then
-
-                ko_yellow "端口已被系统其他服务占用。"
-
+            if ! ko_port_conflict "$STATE" none "$trans" "$p"; then
+                ko_yellow "端口 $p 已被系统其他服务占用。"
                 default=$(ko_random_port)
                 continue
             fi
         fi
 
         if [ "$n" != 3 ] && [ "$trans" != tcp ]; then
-
             if jq -e --argjson p "$p" '
-                .jump!=null and
-                $p>=.jump.low and
-                $p<=.jump.high
+                .jump!=null and $p>=.jump.low and $p<=.jump.high
             ' "$S" >/dev/null; then
-
-                ko_yellow "端口位于HY2跳跃范围内。"
-
+                ko_yellow "端口位于 HY2 跳跃范围内。"
                 default=$(ko_random_port)
                 continue
             fi
         fi
 
-        ko_update \
-            --arg n "$n" \
-            --argjson p "$p" '
-            .ports[$n]=$p |
-            .saved[$n]=$p
-        '
-
+        ko_update --arg n "$n" --argjson p "$p" '.ports[$n]=$p | .saved[$n]=$p'
         ko_green "$tag 已设置端口 $p"
-
         return 0
     done
 }
@@ -1743,88 +1422,56 @@ ko_anytls() {
     local choice host cert key sid
 
     echo
+    ko_green "=== AnyTLS TLS 伪装模式 ==="
+    echo "1. Reality 强伪装（免域名免证书抗探测，默认）"
+    echo "2. 真实域名及有效证书（100% 兼容所有客户端与订阅转换）"
+    echo "3. 自签名证书（易触发母机弱协议告警，不推荐）"
 
-    ko_green "=== AnyTLS TLS模式 ==="
-
-    echo "1. Reality，默认"
-    echo "2. 自有域名及有效证书"
-    echo "3. 自签名证书"
-
-    ko_ask "请选择 > "
-
+    ko_ask "请选择 (1-3，默认 1) > "
     choice="${ANSWER:-1}"
 
     case "$choice" in
-
         1)
             host=$(ko_get '.sni')
-
-            ko_ask "AnyTLS Reality域名，默认 $host > "
-
+            ko_ask "AnyTLS Reality 伪装域名，默认 $host > "
             host="${ANSWER:-$host}"
-
-            ko_host "$host" ||
-                ko_die "域名格式错误。"
+            ko_host "$host" || ko_die "域名格式错误。"
 
             sid=$(ko_get '.any.sid // empty')
-
-            if [ -z "$sid" ]; then
-                sid=$(ko_random_hex 8)
-            fi
+            [ -n "$sid" ] || sid=$(ko_random_hex 8)
 
             ko_update \
                 --arg host "$host" \
                 --arg sid "$sid" '
-                .any.mode="reality" |
-                .any.sni=$host |
-                .any.sid=$sid
+                .any.mode="reality" | .any.sni=$host | .any.sid=$sid
             '
             ;;
-
         2)
-            ko_ask "请输入证书对应域名 > "
+            ko_ask "请输入证书对应真实域名 > "
             host="$ANSWER"
+            ko_host "$host" || ko_die "证书域名格式错误。"
 
-            ko_host "$host" ||
-                ko_die "证书域名格式错误。"
-
-            ko_ask "请输入完整证书文件路径 > "
+            ko_ask "请输入完整证书文件路径（绝对路径） > "
             cert="$ANSWER"
-
-            ko_secret "请输入证书私钥文件路径 > "
+            ko_secret "请输入证书私钥文件路径（绝对路径） > "
             key="$ANSWER"
 
-            case "$cert" in
-                /*) ;;
-                *) ko_die "证书必须使用绝对路径。" ;;
-            esac
+            case "$cert" in /*) ;; *) ko_die "证书必须使用绝对路径。" ;; esac
+            case "$key" in /*) ;; *) ko_die "私钥必须使用绝对路径。" ;; esac
 
-            case "$key" in
-                /*) ;;
-                *) ko_die "私钥必须使用绝对路径。" ;;
-            esac
-
-            [ -r "$cert" ] &&
-            [ -r "$key" ] ||
-                ko_die "证书或私钥文件不可读。"
+            [ -r "$cert" ] && [ -r "$key" ] || ko_die "证书或私钥文件不存在或不可读。"
 
             ko_update \
                 --arg host "$host" \
                 --arg cert "$cert" \
                 --arg key "$key" '
-                .any.mode="cert" |
-                .any.sni=$host |
-                .any.cert=$cert |
-                .any.key=$key
+                .any.mode="cert" | .any.sni=$host | .any.cert=$cert | .any.key=$key
             '
             ;;
-
         3)
             ko_update '.any.mode="selfsigned"'
-
-            ko_yellow "自签名证书需要客户端正确处理证书信任。"
+            ko_yellow "提示: 自签名证书暴露 bing.com 假证书，容易触发母机风控告警。"
             ;;
-
         *)
             ko_die "无效模式。"
             ;;
@@ -1833,11 +1480,8 @@ ko_anytls() {
 
 ko_add_protocol() {
     local n default user pass method length key choice tag
-
     n="$1"
-
-    tag=$(ko_tag "$n") ||
-        ko_die "协议编号无效。"
+    tag=$(ko_tag "$n") || ko_die "协议编号无效。"
 
     if ko_has_protocol "$n"; then
         ko_yellow "$tag 已存在，跳过。"
@@ -1845,7 +1489,6 @@ ko_add_protocol() {
     fi
 
     default=$(ko_get ".saved[\"$n\"] // empty")
-
     if [ -z "$default" ]; then
         if [ "$n" = 2 ]; then
             default=8001
@@ -1857,91 +1500,49 @@ ko_add_protocol() {
     ko_choose_port "$n" "$default"
 
     case "$n" in
-        1|3|4)
-            ;;
-
+        1|3|4) ;;
         2)
             ko_update '.argo.running=true'
-
             FORCE_ARGO=1
             ;;
-
         5)
             ko_anytls
             ;;
-
         6)
-            ko_yellow "SOCKS5没有传输加密，请谨慎开放公网访问。"
-
+            ko_yellow "警告: 明文 SOCKS5 直接暴露公网极易触发母机风控告警，请谨慎开放。"
             user=$(ko_get '.socks.user // empty')
-
-            if [ -z "$user" ]; then
-                user=$(ko_get '.uuid[0:8]')
-            fi
-
-            ko_ask "SOCKS5用户名，默认 $user > "
-
+            [ -n "$user" ] || user=$(ko_get '.uuid[0:8]')
+            ko_ask "SOCKS5 用户名，默认 $user > "
             user="${ANSWER:-$user}"
 
             pass=$(ko_get '.socks.pass // empty')
-
-            if [ -z "$pass" ]; then
-                pass=$(ko_random_hex 24)
-            fi
-
-            ko_secret "SOCKS5密码，回车保留随机密码 > "
-
+            [ -n "$pass" ] || pass=$(ko_random_hex 24)
+            ko_secret "SOCKS5 密码，直接回车保留随机强密码 > "
             pass="${ANSWER:-$pass}"
 
-            case "$user" in
-                *:*) ko_die "用户名不能包含冒号。" ;;
-            esac
+            case "$user" in *:*) ko_die "用户名不能包含冒号。" ;; esac
 
             ko_update --arg u "$user" '.socks.user=$u'
-
             ko_secret_update "$pass" '.socks.pass=$value'
             ;;
-
         7)
-            echo "1. AES-128-GCM，默认"
-            echo "2. AES-256-GCM"
-            echo "3. ChaCha20-Poly1305"
-
-            ko_ask "加密方式 > "
-
+            echo "1. 2022-blake3-aes-128-gcm（默认）"
+            echo "2. 2022-blake3-aes-256-gcm"
+            echo "3. 2022-blake3-chacha20-poly1305"
+            ko_ask "请选择加密方式 > "
             choice="${ANSWER:-1}"
 
             case "$choice" in
-
-                1)
-                    method="2022-blake3-aes-128-gcm"
-                    length=16
-                    ;;
-
-                2)
-                    method="2022-blake3-aes-256-gcm"
-                    length=32
-                    ;;
-
-                3)
-                    method="2022-blake3-chacha20-poly1305"
-                    length=32
-                    ;;
-
-                *)
-                    ko_die "加密方式无效。"
-                    ;;
+                1) method="2022-blake3-aes-128-gcm"; length=16 ;;
+                2) method="2022-blake3-aes-256-gcm"; length=32 ;;
+                3) method="2022-blake3-chacha20-poly1305"; length=32 ;;
+                *) ko_die "加密方式无效。" ;;
             esac
 
             key=$(ko_random_key "$length")
+            [ -n "$key" ] || ko_die "SS2022 密钥生成失败。"
 
-            [ -n "$key" ] ||
-                ko_die "SS2022密钥生成失败。"
-
-            ko_update \
-                --arg m "$method" \
-                '.ss.method=$m'
-
+            ko_update --arg m "$method" '.ss.method=$m'
             ko_secret_update "$key" '.ss.key=$value'
             ;;
     esac
@@ -1949,135 +1550,89 @@ ko_add_protocol() {
 
 ko_remove_protocol() {
     local n
-
     n="$1"
 
-    ko_update --arg n "$n" '
-        del(.ports[$n])
-    '
+    ko_update --arg n "$n" 'del(.ports[$n])'
 
     case "$n" in
-
         2)
             ko_update '.argo.running=false'
             FORCE_ARGO=1
             ;;
-
         3)
             ko_update '.jump=null'
             ;;
     esac
-
     return 0
 }
 
 ko_protocol_list() {
     echo
-
-    ko_green "=== 选择协议节点，支持多选 ==="
-
-    echo "1. VLESS-Reality"
-    echo "2. VMess-WS + Argo"
-    echo "3. Hysteria2"
-    echo "4. TUIC v5"
-    echo "5. AnyTLS"
-    echo "6. SOCKS5"
-    echo "7. Shadowsocks-2022"
-
+    ko_green "=== 选择协议节点（支持多选，TCP/UDP 可复用端口）==="
+    echo "1. VLESS-Reality       （极低内存，TCP 强伪装抗探测）"
+    echo "2. VMess-WS + Argo     （Cloudflare 隧道，需额外约 20M 内存）"
+    echo "3. Hysteria2           （UDP 高速协议）"
+    echo "4. TUIC v5             （UDP 低延迟协议）"
+    echo "5. AnyTLS              （支持 Reality / 真实证书）"
+    echo "6. SOCKS5              （明文代理，公网暴露易风控，慎用）"
+    echo "7. Shadowsocks-2022    （轻量级 SS2022 加密协议）"
     ko_line
-
-    ko_yellow "多个编号使用空格或逗号分隔。"
-    ko_yellow "回车默认 1 3 4"
-
+    ko_yellow "多个编号使用空格或逗号分隔，直接回车默认 1 3 4"
     if [ "$MEM" -le 96 ]; then
-        ko_yellow "低内存机器建议避免同时启动Argo和WARP。"
+        ko_yellow "低内存机器 (${MEM} MiB) 建议避免同时开启 Argo 和 WARP。"
     fi
 }
 
 ko_select_protocols() {
     local input n
-
     ko_protocol_list
 
     ko_ask "协议编号 > "
-
     input="${ANSWER:-$DEFAULT_PROTOCOLS}"
-
     input=$(printf '%s' "$input" | tr ',' ' ')
 
     case "$input" in
-        *[!1-7\ ]*)
-            ko_die "请输入1-7的协议编号。"
-            ;;
+        *[!1-7\ ]*) ko_die "请输入 1-7 的有效协议编号。" ;;
     esac
 
     for n in $input; do
-
         case "$n" in
-            1|2|3|4|5|6|7)
-                ko_add_protocol "$n"
-                ;;
-            *)
-                ko_die "无效协议编号 $n"
-                ;;
+            1|2|3|4|5|6|7) ko_add_protocol "$n" ;;
+            *) ko_die "无效协议编号: $n" ;;
         esac
     done
 
-    jq -e '.ports|length>0' "$S" >/dev/null ||
-        ko_die "至少选择一个协议。"
+    jq -e '.ports|length>0' "$S" >/dev/null || ko_die "请至少选择一个协议。"
 }
 
 # ==============================================================
-# DNS
+# DNS 加密管理（DoH 防 53 端口劫持）
 # ==============================================================
 
 ko_doh_host() {
     case "$1" in
-
-        1.1.1.1|1.0.0.1|2606:4700:4700::1111|2606:4700:4700::1001)
-            echo cloudflare-dns.com
-            ;;
-
-        8.8.8.8|8.8.4.4|2001:4860:4860::8888|2001:4860:4860::8844)
-            echo dns.google
-            ;;
-
-        9.9.9.9|149.112.112.112|2620:fe::fe|2620:fe::9)
-            echo dns.quad9.net
-            ;;
-
-        223.5.5.5|223.6.6.6|2400:3200::1|2400:3200:baba::1)
-            echo dns.alidns.com
-            ;;
-
-        *)
-            echo ""
-            ;;
+        1.1.1.1|1.0.0.1|2606:4700:4700::1111|2606:4700:4700::1001) echo cloudflare-dns.com ;;
+        8.8.8.8|8.8.4.4|2001:4860:4860::8888|2001:4860:4860::8844) echo dns.google ;;
+        9.9.9.9|149.112.112.112|2620:fe::fe|2620:fe::9)            echo dns.quad9.net ;;
+        223.5.5.5|223.6.6.6|2400:3200::1|2400:3200:baba::1)        echo dns.alidns.com ;;
+        *) echo "" ;;
     esac
 }
 
 ko_set_doh() {
     local ip host
-
     ip=$(ko_strip_ip "$1")
     host="${2:-}"
 
-    ko_ip "$ip" ||
-        ko_die "请输入有效的IPv4或IPv6地址。"
-
-    if [ -z "$host" ]; then
-        host=$(ko_doh_host "$ip")
-    fi
-
+    ko_ip "$ip" || ko_die "请输入有效的纯 IPv4 或 IPv6 地址（防 53 端口劫持）。"
+    [ -n "$host" ] || host=$(ko_doh_host "$ip")
     if [ -n "$host" ]; then
-        ko_host "$host" ||
-            ko_die "DoH域名无效。"
+        ko_host "$host" || ko_die "DoH Host/SNI 域名无效。"
     fi
 
     ko_update \
         --arg ip "$ip" \
         --arg host "$host" '
-
         .dns.servers=[
             (
                 {
@@ -2086,15 +1641,12 @@ ko_set_doh() {
                     server:$ip,
                     server_port:443,
                     path:"/dns-query"
-                }+
+                } +
                 (
                     if $host!="" then
                         {
                             headers:{Host:$host},
-                            tls:{
-                                enabled:true,
-                                server_name:$host
-                            }
+                            tls:{enabled:true, server_name:$host}
                         }
                     else {}
                     end
@@ -2105,155 +1657,100 @@ ko_set_doh() {
 }
 
 ko_local_dns() {
-    ko_update '
-        .dns.servers=[
-            {
-                type:"local",
-                tag:"local"
-            }
-        ]
-    '
+    ko_update '.dns.servers=[{type:"local", tag:"local"}]'
 }
 
 ko_dns_test() {
     local target ip address host code
-
     target="https://speed.cloudflare.com/__down?bytes=1000"
 
-    ko_green "=== DNS连通性测试 ==="
+    ko_green "=== DNS 连通性测试（Cloudflare 接口）==="
 
-    code=$(curl -s \
-        --max-time 5 \
-        -o /dev/null \
-        -w '%{http_code}' \
-        "$target" || true)
+    code=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "$target" || true)
+    printf '%-30s HTTP %s\n' "系统默认 DNS (53端口)" "${code:-000}"
 
-    echo "系统DNS HTTP ${code:-000}"
-
-    for ip in \
-        8.8.8.8 \
-        1.1.1.1 \
-        2001:4860:4860::8888 \
-        2606:4700:4700::1111
-    do
+    for ip in 8.8.8.8 1.1.1.1 2001:4860:4860::8888 2606:4700:4700::1111; do
         host=$(ko_doh_host "$ip")
         address="$ip"
+        case "$ip" in *:*) address="[$ip]" ;; esac
 
-        case "$ip" in
-            *:*) address="[$ip]" ;;
-        esac
-
-        code=$(curl -s \
-            --max-time 5 \
+        code=$(curl -s --max-time 5 \
             --resolve "$host:443:$address" \
             --doh-url "https://$host/dns-query" \
-            -o /dev/null \
-            -w '%{http_code}' \
-            "$target" || true)
-
-        printf '%-30s HTTP %s\n' \
-            "$ip" "${code:-000}"
+            -o /dev/null -w '%{http_code}' "$target" || true)
+        printf '%-30s HTTP %s\n' "$ip ($host)" "${code:-000}"
     done
 }
 
 ko_dns_menu() {
     local ip host choice
 
-    ko_green "=== DNS加密管理 ==="
-
-    echo "1. Google IPv4 DoH"
-    echo "2. Cloudflare IPv4 DoH"
-    echo "3. Google IPv6 DoH"
-    echo "4. Cloudflare IPv6 DoH"
-    echo "5. 自定义DoH"
-    echo "6. 恢复系统DNS"
-    echo "7. 切换解析优先策略"
-    echo "8. DNS连通性测试"
+    ko_green "=== DNS 加密管理（防母机 53 端口劫持）==="
+    echo "1. 开启 Google IPv4 DoH (8.8.8.8) [推荐]"
+    echo "2. 开启 Cloudflare IPv4 DoH (1.1.1.1)"
+    echo "3. 开启 Google IPv6 DoH (2001:4860:4860::8888)"
+    echo "4. 开启 Cloudflare IPv6 DoH (2606:4700:4700::1111)"
+    echo "5. 自定义纯 IP DoH"
+    echo "6. 恢复系统默认 DNS (local)"
+    echo "7. 切换域名解析优先策略 (prefer_ipv4 / prefer_ipv6)"
+    echo "8. DNS 与 DoH 连通性测试"
     echo "0. 返回"
 
     ko_ask "请输入选择 > "
-
     choice="$ANSWER"
 
     case "$choice" in
-
         1) ko_set_doh 8.8.8.8 ;;
         2) ko_set_doh 1.1.1.1 ;;
         3) ko_set_doh 2001:4860:4860::8888 ;;
         4) ko_set_doh 2606:4700:4700::1111 ;;
-
         5)
-            ko_ask "DoH上游IP > "
+            ko_ask "DoH 上游纯 IP > "
             ip="$ANSWER"
-
-            ko_ask "对应Host/SNI，已知地址可以留空 > "
+            ko_ask "对应 Host/SNI，已知公共 IP 可留空 > "
             host="$ANSWER"
-
             ko_set_doh "$ip" "$host"
             ;;
-
-        6)
-            ko_local_dns
-            ;;
-
+        6) ko_local_dns ;;
         7)
-            echo "1. IPv4优先"
-            echo "2. IPv6优先"
-
+            echo "1. IPv4 优先 (prefer_ipv4)"
+            echo "2. IPv6 优先 (prefer_ipv6)"
             ko_ask "请选择 > "
-
             case "$ANSWER" in
-                1)
-                    ko_update '.dns.strategy="prefer_ipv4"'
-                    ;;
-                2)
-                    ko_update '.dns.strategy="prefer_ipv6"'
-                    ;;
-                *)
-                    exit 0
-                    ;;
+                1) ko_update '.dns.strategy="prefer_ipv4"' ;;
+                2) ko_update '.dns.strategy="prefer_ipv6"' ;;
+                *) exit 0 ;;
             esac
             ;;
-
         8)
             ko_dns_test
             exit 0
             ;;
-
-        *)
-            exit 0
-            ;;
+        *) exit 0 ;;
     esac
 }
 
 # ==============================================================
-# WARP独立注册
+# WARP 独立注册（绝不使用公共写死私钥）
 # ==============================================================
 
 ko_warp_generate() {
     local public v4 v6
 
-    ko_ask "确认使用Cloudflare WARP服务条款注册本机密钥？(y/n) > "
-
+    ko_ask "确认使用 Cloudflare WARP 服务条款为本机注册独立密钥？(y/n) > "
     case "$ANSWER" in
         y|Y) ;;
         *) exit 0 ;;
     esac
 
     "$CORE" generate wg-keypair > "$W/wg.keys" ||
-        ko_die "生成WireGuard密钥失败。"
+        ko_die "生成 WireGuard 密钥失败。"
 
-    awk '/PrivateKey:/{
-        printf "%s",$2
-    }' "$W/wg.keys" > "$W/wg.private"
+    awk '/PrivateKey:/{printf "%s",$2}' "$W/wg.keys" > "$W/wg.private"
+    public=$(awk '/PublicKey:/{print $2}' "$W/wg.keys")
 
-    public=$(awk '/PublicKey:/{
-        print $2
-    }' "$W/wg.keys")
-
-    [ -s "$W/wg.private" ] &&
-    [ -n "$public" ] ||
-        ko_die "WireGuard密钥解析失败。"
+    [ -s "$W/wg.private" ] && [ -n "$public" ] ||
+        ko_die "WireGuard 密钥解析失败。"
 
     jq -n \
         --arg pub "$public" \
@@ -2268,119 +1765,81 @@ ko_warp_generate() {
         }
     ' > "$W/warp.request"
 
-    ko_yellow "正在注册独立WARP配置..."
+    ko_yellow "正在向 Cloudflare 注册独立 WARP 账户..."
 
-    curl -fsS \
-        --max-time 15 \
+    curl -fsS --max-time 15 \
         -H 'Content-Type: application/json' \
         --data-binary "@$W/warp.request" \
         -o "$W/warp.response" \
         https://api.cloudflareclient.com/v0a2158/reg ||
-        ko_die "WARP注册失败，已有配置保持不变。"
+        ko_die "WARP 注册失败，原有配置保持不变（为保障安全绝不回退公共私钥）。"
 
-    v4=$(jq -r '
-        .config.interface.addresses.v4 // empty
-    ' "$W/warp.response")
+    v4=$(jq -r '.config.interface.addresses.v4 // empty' "$W/warp.response")
+    v6=$(jq -r '.config.interface.addresses.v6 // empty' "$W/warp.response")
 
-    v6=$(jq -r '
-        .config.interface.addresses.v6 // empty
-    ' "$W/warp.response")
-
-    ko_ipv4 "$v4" ||
-        ko_die "WARP没有返回有效IPv4地址。"
-
-    ko_ipv6 "$v6" ||
-        ko_die "WARP没有返回有效IPv6地址。"
+    ko_ipv4 "$v4" || ko_die "WARP 未返回有效 IPv4 地址。"
+    ko_ipv6 "$v6" || ko_die "WARP 未返回有效 IPv6 地址。"
 
     jq -e '
         .config.client_id as $id |
-
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-        as $alphabet |
-
-        [
-            range(0;4) as $i |
-            ($alphabet|index($id[$i:($i+1)]))
-        ] as $a |
-
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" as $alphabet |
+        [range(0;4) as $i | ($alphabet|index($id[$i:($i+1)]))] as $a |
         if ($a|length)!=4 or any($a[];.==null)
         then error("invalid client_id")
-        else
-            [
-                ($a[0]*4+($a[1]/16|floor)),
-                (($a[1]%16)*16+($a[2]/4|floor)),
-                (($a[2]%4)*64+$a[3])
-            ]
+        else [
+            ($a[0]*4+($a[1]/16|floor)),
+            (($a[1]%16)*16+($a[2]/4|floor)),
+            (($a[2]%4)*64+$a[3])
+        ]
         end
     ' "$W/warp.response" > "$W/reserved" ||
-        ko_die "WARP的client_id解析失败。"
+        ko_die "WARP client_id 解析失败。"
 
     ko_update \
         --rawfile key "$W/wg.private" \
         --arg v4 "$v4" \
         --arg v6 "$v6" \
         --slurpfile reserved "$W/reserved" '
-
         .warp={
             type:"wireguard",
             tag:"wireguard-out",
             mtu:1280,
             workers:1,
-
-            address:[
-                ($v4+"/32"),
-                ($v6+"/128")
-            ],
-
+            address:[($v4+"/32"), ($v6+"/128")],
             private_key:$key,
-
             peers:[
                 {
                     address:"engage.cloudflareclient.com",
                     port:2408,
-                    public_key:
-                        "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
-                    allowed_ips:[
-                        "0.0.0.0/0",
-                        "::/0"
-                    ],
+                    public_key:"bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+                    allowed_ips:["0.0.0.0/0", "::/0"],
                     reserved:$reserved[0]
                 }
             ]
         }
     '
 
-    rm -f \
-        "$W/wg.keys" \
-        "$W/wg.private" \
-        "$W/warp.request" \
-        "$W/warp.response" \
-        "$W/reserved"
+    rm -f "$W/wg.keys" "$W/wg.private" "$W/warp.request" "$W/warp.response" "$W/reserved"
 }
 
 ko_warp_menu() {
     local choice tag url
 
-    ko_green "=== WARP分流管理 ==="
-
-    echo "1. 添加分流服务"
-    echo "2. 重新生成独立WARP账户"
-    echo "3. 清空WARP分流恢复直连"
+    ko_green "=== WARP 分流管理 ==="
+    echo "1. 添加分流服务 (走 WARP)"
+    echo "2. 重新注册独立 WARP 账户"
+    echo "3. 清空 WARP 分流并恢复直连（释放内存）"
     echo "0. 返回"
 
     ko_ask "请输入选择 > "
-
     choice="$ANSWER"
 
     case "$choice" in
-
         1)
-            echo "1.OpenAI 2.Claude 3.Gemini"
-            echo "4.Google 5.TikTok 6.Twitter"
+            echo "1.OpenAI  2.Claude  3.Gemini"
+            echo "4.Google  5.TikTok  6.Twitter"
             echo "7.YouTube 8.Netflix 9.Telegram"
-
             ko_ask "请选择服务 > "
-
             case "$ANSWER" in
                 1) tag=openai ;;
                 2) tag=claude ;;
@@ -2407,62 +1866,42 @@ ko_warp_menu() {
                     ;;
             esac
 
-            ko_update \
-                --arg tag "$tag" \
-                --arg url "$url" '
-
+            ko_update --arg tag "$tag" --arg url "$url" '
                 .rules |= (
-                    map(select(.tag!=$tag))+
-                    [
-                        {
-                            tag:$tag,
-                            type:"remote",
-                            format:"binary",
-                            url:$url
-                        }
-                    ]
+                    map(select(.tag!=$tag)) +
+                    [{
+                        tag:$tag,
+                        type:"remote",
+                        format:"binary",
+                        url:$url,
+                        download_detour:"direct"
+                    }]
                 )
             '
             ;;
-
-        2)
-            ko_warp_generate
-            ;;
-
-        3)
-            ko_update '.warp=null | .rules=[]'
-            ;;
-
-        *)
-            exit 0
-            ;;
+        2) ko_warp_generate ;;
+        3) ko_update '.warp=null | .rules=[]' ;;
+        *) exit 0 ;;
     esac
 }
 
 # ==============================================================
-# 统一生成sing-box服务端配置
+# 统一渲染 sing-box 服务端配置
 # ==============================================================
 
 ko_render_config() {
     jq \
         --arg log "$LOG" \
         --arg ntp "$NTP_DEFAULT" '
-
         . as $s |
 
         def reality($host;$ids):
         {
             enabled:true,
             server_name:$host,
-
             reality:{
                 enabled:true,
-
-                handshake:{
-                    server:$host,
-                    server_port:443
-                },
-
+                handshake:{server:$host, server_port:443},
                 private_key:$s.keys.private,
                 short_id:$ids
             }
@@ -2477,329 +1916,175 @@ ko_render_config() {
 
         def anytls:
             if $s.any.mode=="cert" then
-
                 {
                     enabled:true,
                     server_name:$s.any.sni,
                     certificate_path:$s.any.cert,
                     key_path:$s.any.key
                 }
-
             elif $s.any.mode=="selfsigned" then
                 cert
-
             else
-                reality($s.any.sni;[$s.any.sid,""])
+                reality($s.any.sni; [$s.any.sid, ""])
             end;
 
         def inbound($n;$p):
-
-            {
-                listen:$s.listen,
-                listen_port:$p
-            }+
-
+            {listen:$s.listen, listen_port:$p} +
             (
                 if $n=="1" then
-
                     {
                         type:"vless",
                         tag:"vless-reality",
-
-                        users:[
-                            {
-                                uuid:$s.uuid,
-                                flow:"xtls-rprx-vision"
-                            }
-                        ],
-
-                        tls:reality($s.sni;[""])
+                        users:[{uuid:$s.uuid, flow:"xtls-rprx-vision"}],
+                        tls:reality($s.sni; [""])
                     }
-
                 elif $n=="2" then
-
                     {
                         type:"vmess",
                         tag:"vmess-ws",
                         listen:"127.0.0.1",
-
-                        users:[
-                            {uuid:$s.uuid}
-                        ],
-
+                        users:[{uuid:$s.uuid}],
                         transport:{
                             type:"ws",
                             path:"/vmess-argo",
-                            early_data_header_name:
-                                "Sec-WebSocket-Protocol"
+                            early_data_header_name:"Sec-WebSocket-Protocol"
                         }
                     }
-
                 elif $n=="3" then
-
                     {
                         type:"hysteria2",
                         tag:"hysteria2",
-
-                        users:[
-                            {password:$s.uuid}
-                        ],
-
+                        users:[{password:$s.uuid}],
                         ignore_client_bandwidth:false,
-
                         masquerade:"https://bing.com",
-
-                        tls:(
-                            cert+
-                            {
-                                alpn:["h3"],
-                                min_version:"1.3",
-                                max_version:"1.3"
-                            }
-                        )
+                        tls:(cert + {alpn:["h3"], min_version:"1.3", max_version:"1.3"})
                     }
-
                 elif $n=="4" then
-
                     {
                         type:"tuic",
                         tag:"tuic",
-
-                        users:[
-                            {
-                                uuid:$s.uuid,
-                                password:$s.uuid
-                            }
-                        ],
-
+                        users:[{uuid:$s.uuid, password:$s.uuid}],
                         congestion_control:"bbr",
-
-                        tls:(
-                            cert+
-                            {
-                                alpn:["h3"]
-                            }
-                        )
+                        tls:(cert + {alpn:["h3"]})
                     }
-
                 elif $n=="5" then
-
                     {
                         type:"anytls",
                         tag:"anytls",
-
-                        users:[
-                            {password:$s.uuid}
-                        ],
-
+                        users:[{password:$s.uuid}],
                         tls:anytls
                     }
-
                 elif $n=="6" then
-
                     {
                         type:"socks",
                         tag:"socks5-in",
-
-                        users:[
-                            {
-                                username:$s.socks.user,
-                                password:$s.socks.pass
-                            }
-                        ]
+                        users:[{username:$s.socks.user, password:$s.socks.pass}]
                     }
-
                 elif $n=="7" then
-
                     {
                         type:"shadowsocks",
                         tag:"shadowsocks-2022",
-
                         method:$s.ss.method,
                         password:$s.ss.key,
-
-                        multiplex:{
-                            enabled:true
-                        }
+                        multiplex:{enabled:true}
                     }
-
                 else
                     error("unknown protocol")
                 end
             );
 
         {
-            log:{
-                disabled:false,
-                level:"error",
-                output:$log,
-                timestamp:true
-            },
-
-            ntp:{
-                enabled:true,
-                server:$ntp,
-                server_port:123,
-                interval:"60m"
-            },
-
+            log:{disabled:false, level:"error", output:$log, timestamp:true},
+            ntp:{enabled:true, server:$ntp, server_port:123, interval:"60m"},
             dns:$s.dns,
-
             inbounds:[
-                range(1;8) |
-                tostring as $n |
+                range(1;8) | tostring as $n |
                 select($s.ports[$n]!=null) |
-                inbound($n;$s.ports[$n])
+                inbound($n; $s.ports[$n])
             ],
-
-            outbounds:[
-                {
-                    type:"direct",
-                    tag:"direct"
-                }
-            ],
-
+            outbounds:[{type:"direct", tag:"direct"}],
             route:{
                 default_domain_resolver:"local",
-
                 rule_set:$s.rules,
-
                 rules:(
-                    if ($s.rules|length)>0 and $s.warp!=null
-                    then
-                        [
-                            {
-                                rule_set:[$s.rules[].tag],
-                                action:"route",
-                                outbound:"wireguard-out"
-                            }
-                        ]
+                    if ($s.rules|length)>0 and $s.warp!=null then
+                        [{rule_set:[$s.rules[].tag], action:"route", outbound:"wireguard-out"}]
                     else []
                     end
                 ),
-
                 final:"direct"
             }
+        } +
+        (if $s.warp!=null then {endpoints:[$s.warp]} else {} end)
+    ' "$S" > "$K" || ko_die "生成 sing-box 正式配置失败。"
 
-        }+
-
-        (
-            if $s.warp!=null
-            then {endpoints:[$s.warp]}
-            else {}
-            end
-        )
-
-    ' "$S" > "$K" ||
-        ko_die "生成sing-box正式配置失败。"
-
-    [ -s "$K" ] ||
-        ko_die "生成的核心配置为空。"
-
+    [ -s "$K" ] || ko_die "生成的核心配置为空。"
     chmod 600 "$S" "$K"
 
     jq -r '.ports["2"] // 8001' "$S" > "$N/argo.port"
-
     jq -j '.argo.token // ""' "$S" > "$N/argo.token"
-
     chmod 600 "$N/argo.port" "$N/argo.token"
 }
 
 # ==============================================================
-# 地区名称和Base64订阅
+# 节点订阅与 Base64 输出
 # ==============================================================
 
 ko_argo_domain() {
     [ -r "$ALOG" ] || return 0
-
-    grep -Eo \
-        'https://[A-Za-z0-9-]+\.trycloudflare\.com' \
-        "$ALOG" 2>/dev/null |
+    grep -Eo 'https://[A-Za-z0-9-]+\.trycloudflare\.com' "$ALOG" 2>/dev/null |
         tail -n 1 |
         sed 's|^https://||'
 }
 
 ko_urls() {
     local domain
-
     [ -s "$STATE" ] || return 1
 
     domain=""
-
     if [ "$(jq -r '.argo.token==""' "$STATE")" = true ]; then
-
         domain=$(ko_argo_domain || true)
-
         if [ -n "$domain" ]; then
             printf '%s\n' "$domain" > "$R/argo.domain"
         elif [ -s "$R/argo.domain" ]; then
             domain=$(cat "$R/argo.domain")
         fi
-
     else
         domain=$(jq -r '.argo.domain // empty' "$STATE")
     fi
 
     jq -r --arg domain "$domain" '
-
         . as $s |
 
         def area($c):
-
             {
-                HK:"香港🇭🇰",
-                TW:"台湾🇹🇼",
-                MO:"澳门🇲🇴",
-                JP:"日本🇯🇵",
-                SG:"新加坡🇸🇬",
-                KR:"韩国🇰🇷",
-                US:"美国🇺🇸",
-                GB:"英国🇬🇧",
-                UK:"英国🇬🇧",
-                DE:"德国🇩🇪",
-                FR:"法国🇫🇷",
-                CA:"加拿大🇨🇦",
-                AU:"澳大利亚🇦🇺",
-                NL:"荷兰🇳🇱",
-                RU:"俄罗斯🇷🇺",
-                IN:"印度🇮🇳",
-                TH:"泰国🇹🇭",
-                VN:"越南🇻🇳",
-                MY:"马来西亚🇲🇾"
+                HK:"香港🇭🇰", TW:"台湾🇹🇼", MO:"澳门🇲🇴", JP:"日本🇯🇵",
+                SG:"新加坡🇸🇬", KR:"韩国🇰🇷", US:"美国🇺🇸", GB:"英国🇬🇧",
+                UK:"英国🇬🇧", DE:"德国🇩🇪", FR:"法国🇫🇷", CA:"加拿大🇨🇦",
+                AU:"澳大利亚🇦🇺", NL:"荷兰🇳🇱", RU:"俄罗斯🇷🇺", IN:"印度🇮🇳",
+                TH:"泰国🇹🇭", VN:"越南🇻🇳", MY:"马来西亚🇲🇾"
             }[$c] // $c;
 
         def region($a):
-            if $s.region!="" then
-                area($s.region)
-            else
-                area($a.region)
-            end;
+            if $s.region!="" then area($s.region) else area($a.region) end;
 
         def remark($a;$name):
             region($a)+"-"+$a.stack+"-"+$name;
 
         def host($a):
-            if ($a.host|contains(":"))
-            then "["+$a.host+"]"
-            else $a.host
-            end;
+            if ($a.host|contains(":")) then "["+$a.host+"]" else $a.host end;
 
         def enc: @uri;
 
-        range(1;8) |
-        tostring as $n |
-
+        range(1;8) | tostring as $n |
         select($s.ports[$n]!=null) |
-
         ($s.ports[$n]|tostring) as $p |
 
         if $n=="2" then
-
-            if $domain!="" and $s.argo.running
-            then
+            if $domain!="" and $s.argo.running then
                 {
                     v:"2",
-                    ps:remark($s.nodes[0];"argo-vmess"),
+                    ps:remark($s.nodes[0]; "argo-vmess"),
                     add:$s.argo.cf,
                     port:($s.argo.port|tostring),
                     id:$s.uuid,
@@ -2813,119 +2098,69 @@ ko_urls() {
                     sni:$domain,
                     alpn:"",
                     fp:"firefox"
-                } |
-                tojson |
-                @base64 |
-                "vmess://"+.
-
+                } | tojson | @base64 | "vmess://"+.
             else empty
             end
-
         else
-
             $s.nodes[] as $a |
-
             (host($a)+":"+$p) as $server |
 
             if $n=="1" then
-
                 "vless://"+$s.uuid+"@"+$server+
                 "?encryption=none&flow=xtls-rprx-vision"+
                 "&security=reality&sni="+($s.sni|enc)+
                 "&fp=firefox&pbk="+$s.keys.public+
-                "&type=tcp&headerType=none#"+
-                (remark($a;"reality")|enc)
+                "&type=tcp&headerType=none#"+(remark($a;"reality")|enc)
 
             elif $n=="3" then
-
                 (
-                    if $s.jump!=null
-                    then
-                        "&mport="+$p+","+
-                        ($s.jump.low|tostring)+"-"+
-                        ($s.jump.high|tostring)
+                    if $s.jump!=null then
+                        "&mport="+$p+","+($s.jump.low|tostring)+"-"+($s.jump.high|tostring)
                     else ""
                     end
                 ) as $hop |
-
                 "hysteria2://"+$s.uuid+"@"+$server+
-                "/?sni=www.bing.com&insecure=1"+
-                "&pinSHA256="+$s.pem.pin+
-                "&alpn=h3"+$hop+"#"+
-                (remark($a;"hy2")|enc)
+                "/?sni=www.bing.com&insecure=1&pinSHA256="+$s.pem.pin+
+                "&alpn=h3"+$hop+"#"+(remark($a;"hy2")|enc)
 
             elif $n=="4" then
-
-                "tuic://"+$s.uuid+":"+$s.uuid+
-                "@"+$server+
+                "tuic://"+$s.uuid+":"+$s.uuid+"@"+$server+
                 "?sni=www.bing.com&congestion_control=bbr"+
-                "&udp_relay_mode=native&alpn=h3"+
-                "&allow_insecure=1#"+
+                "&udp_relay_mode=native&alpn=h3&allow_insecure=1#"+
                 (remark($a;"tuic")|enc)
 
             elif $n=="5" then
-
                 (
                     if $s.any.mode=="reality" then
-
-                        "?security=reality&sni="+
-                        ($s.any.sni|enc)+
-                        "&fp=firefox&pbk="+$s.keys.public+
-                        "&sid="+$s.any.sid
-
+                        "?security=reality&sni="+($s.any.sni|enc)+
+                        "&fp=firefox&pbk="+$s.keys.public+"&sid="+$s.any.sid
                     elif $s.any.mode=="cert" then
-
-                        "?sni="+($s.any.sni|enc)+
-                        "&insecure=0"
-
+                        "?sni="+($s.any.sni|enc)+"&insecure=0"
                     else
-
                         "?insecure=1&sni=bing.com"
-
                     end
                 ) as $params |
-
-                "anytls://"+$s.uuid+"@"+$server+
-                "/"+$params+"#"+
-                (remark($a;"any")|enc)
+                "anytls://"+$s.uuid+"@"+$server+"/"+$params+"#"+(remark($a;"any")|enc)
 
             elif $n=="6" then
-
-                (
-                    $s.socks.user+":"+$s.socks.pass |
-                    @base64
-                ) as $auth |
-
-                "socks://"+$auth+"@"+$server+"#"+
-                (remark($a;"socks5")|enc)
+                ($s.socks.user+":"+$s.socks.pass | @base64) as $auth |
+                "socks://"+$auth+"@"+$server+"#"+(remark($a;"socks5")|enc)
 
             elif $n=="7" then
-
-                (
-                    $s.ss.method+":"+$s.ss.key |
-                    @base64
-                ) as $auth |
-
-                "ss://"+$auth+"@"+$server+"#"+
-                (remark($a;"ss2022")|enc)
+                ($s.ss.method+":"+$s.ss.key | @base64) as $auth |
+                "ss://"+$auth+"@"+$server+"#"+(remark($a;"ss2022")|enc)
 
             else empty
             end
         end
-
     ' "$STATE" > "$W/url.next" || return 1
 
-    base64 < "$W/url.next" > "$W/base64.raw" ||
-        return 1
-
-    tr -d '\r\n' < "$W/base64.raw" > "$W/sub.next" ||
-        return 1
+    base64 < "$W/url.next" > "$W/base64.raw" || return 1
+    tr -d '\r\n' < "$W/base64.raw" > "$W/sub.next" || return 1
 
     chmod 600 "$W/url.next" "$W/sub.next"
-
     mv -f "$W/url.next" "$URLS" || return 1
     mv -f "$W/sub.next" "$SUB" || return 1
-
     return 0
 }
 
@@ -2933,52 +2168,38 @@ ko_show_nodes() {
     ko_urls || ko_die "订阅生成失败。"
 
     if [ ! -s "$SUB" ]; then
-
         ko_yellow "当前没有可输出的节点。"
-
         if [ -f "$ALOG" ]; then
-            ko_yellow "若启用了Argo，请稍后使用 sb -c 获取。"
+            ko_yellow "若启用了 Argo，请稍后使用 sb -c 获取。"
         fi
-
         return 0
     fi
 
     echo
-
     ko_green "================ 节点 Base64 编码 ================"
-
     echo
-
     printf '%s' "$PURPLE"
     cat "$SUB"
     printf '%s\n' "$RESET"
-
     echo
-
     ko_green "==================================================="
-
     ko_yellow "订阅包含访问凭据，请妥善保管。"
-
     echo
 }
 
 # ==============================================================
-# 服务运行入口
+# 服务运行入口与进程管理（兼容 OpenRC zap / 残留清理 / systemd）
 # ==============================================================
 
 ko_run_core() {
     ko_profile
-
     cd "$D"
-
     printf '%s\n' "$$" > "$R/sing-box.pid"
-
     exec "$BIN" run -c "$CONFIG"
 }
 
 ko_run_argo() {
     local port
-
     ko_profile
 
     export GOMEMLIMIT="$AR_MEM"
@@ -2986,30 +2207,22 @@ ko_run_argo() {
     export GOMAXPROCS=1
 
     port=$(cat "$LIVE/argo.port")
-
     ko_valid_port "$port" || exit 1
 
     printf '%s\n' "$$" > "$R/argo.pid"
-
     rm -f "$R/argo.domain"
-
     : > "$ALOG"
 
     if [ -s "$LIVE/argo.token" ]; then
-
         TUNNEL_TOKEN=$(cat "$LIVE/argo.token")
-
         export TUNNEL_TOKEN
-
         exec "$ARGO" tunnel \
             --edge-ip-version auto \
             --no-autoupdate \
             --ha-connections 1 \
             --protocol http2 \
             run >> "$ALOG" 2>&1
-
     else
-
         exec "$ARGO" tunnel \
             --url "http://127.0.0.1:$port" \
             --no-autoupdate \
@@ -3019,44 +2232,48 @@ ko_run_argo() {
     fi
 }
 
-ko_pid() {
-    local name expected pid exe
+ko_pid_alive_exact() {
+    local pid expected exe
+    pid="$1"
+    expected="$2"
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -r "/proc/$pid/stat" ] || return 1
+    grep -q ') Z' "/proc/$pid/stat" 2>/dev/null && return 1
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+    [ "$exe" = "$expected" ]
+}
 
+ko_pid() {
+    local name expected pid pdir
     name="$1"
     expected="$L/$name"
 
     [ -x "$expected" ] || return 1
 
     if [ -r "$R/$name.pid" ]; then
-
         pid=$(cat "$R/$name.pid" 2>/dev/null || true)
-
-        case "$pid" in
-            ''|*[!0-9]*)
-                ;;
-            *)
-                exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
-
-                if [ "$exe" = "$expected" ]; then
-                    echo "$pid"
-                    return 0
-                fi
-                ;;
-        esac
+        if ko_pid_alive_exact "$pid" "$expected"; then
+            echo "$pid"
+            return 0
+        fi
     fi
 
     if ko_have pidof; then
-
         for pid in $(pidof "$name" 2>/dev/null || true); do
-
-            exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
-
-            if [ "$exe" = "$expected" ]; then
+            if ko_pid_alive_exact "$pid" "$expected"; then
                 echo "$pid"
                 return 0
             fi
         done
     fi
+
+    for pdir in /proc/[0-9]*; do
+        pid="${pdir#/proc/}"
+        if ko_pid_alive_exact "$pid" "$expected"; then
+            echo "$pid"
+            return 0
+        fi
+    done
 
     return 1
 }
@@ -3065,36 +2282,43 @@ ko_running() {
     ko_pid "$1" >/dev/null 2>&1
 }
 
+ko_kill_residual() {
+    local name pid i
+    name="$1"
+    pid=$(ko_pid "$name" || true)
+    [ -n "$pid" ] || return 0
+
+    kill "$pid" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 15 ]; do
+        ko_running "$name" || return 0
+        sleep 1
+        i=$((i+1))
+    done
+
+    pid=$(ko_pid "$name" || true)
+    [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
+}
+
 ko_unit_path() {
     case "$INIT" in
-        systemd)
-            echo "/etc/systemd/system/$1.service"
-            ;;
-        openrc)
-            echo "/etc/init.d/$1"
-            ;;
-        *)
-            return 1
-            ;;
+        systemd) echo "/etc/systemd/system/$1.service" ;;
+        openrc)  echo "/etc/init.d/$1" ;;
+        *)       return 1 ;;
     esac
 }
 
 ko_registered() {
     local file
-
     file=$(ko_unit_path "$1") || return 1
-
-    [ -f "$file" ] &&
-        grep -qF 'KO Lite V4' "$file"
+    [ -f "$file" ] && grep -qE 'KO Lite V[45]' "$file"
 }
 
 ko_service_status() {
     if ko_running "$1"; then
         echo "运行中"
-
     elif ko_registered "$1"; then
         echo "已停止"
-
     else
         echo "未安装"
     fi
@@ -3102,19 +2326,15 @@ ko_service_status() {
 
 ko_service() {
     local name action
-
     name="$1"
     action="$2"
 
-    ko_registered "$name" ||
-        return 1
+    ko_registered "$name" || return 1
 
     case "$INIT" in
-
         systemd)
             systemctl "$action" "$name"
             ;;
-
         openrc)
             case "$action" in
                 enable)
@@ -3123,12 +2343,26 @@ ko_service() {
                 disable)
                     rc-update del "$name" default
                     ;;
+                start)
+                    rc-service "$name" zap >/dev/null 2>&1 || true
+                    rc-service "$name" start
+                    ;;
+                stop)
+                    rc-service "$name" stop >/dev/null 2>&1 || true
+                    rc-service "$name" zap >/dev/null 2>&1 || true
+                    ko_kill_residual "$name"
+                    ;;
+                restart)
+                    rc-service "$name" stop >/dev/null 2>&1 || true
+                    rc-service "$name" zap >/dev/null 2>&1 || true
+                    ko_kill_residual "$name"
+                    rc-service "$name" start
+                    ;;
                 *)
                     rc-service "$name" "$action"
                     ;;
             esac
             ;;
-
         *)
             return 1
             ;;
@@ -3137,49 +2371,33 @@ ko_service() {
 
 ko_wait_service() {
     local name old pid i
-
     name="$1"
     old=""
     i=0
 
     while [ "$i" -lt 10 ]; do
-
         pid=$(ko_pid "$name" || true)
-
-        if [ -n "$pid" ] &&
-           [ "$pid" = "$old" ]; then
-
+        if [ -n "$pid" ] && [ "$pid" = "$old" ]; then
             printf '%s\n' "$pid" > "$R/$name.last"
             return 0
         fi
-
         old="$pid"
-
         sleep 1
-
         i=$((i+1))
     done
-
     return 1
 }
 
 ko_write_unit() {
     local name mode file tmp
-
     name="$1"
     mode="$2"
 
-    file=$(ko_unit_path "$name") ||
-        ko_die "不支持的服务管理环境。"
+    file=$(ko_unit_path "$name") || ko_die "不支持的服务管理环境。"
+    [ ! -L "$file" ] || ko_die "$file 是软链接，拒绝覆盖。"
 
-    if [ -L "$file" ]; then
-        ko_die "$file 是软链接，拒绝覆盖。"
-    fi
-
-    if [ -e "$file" ] &&
-       ! grep -qF 'KO Lite V4' "$file"; then
-
-        ko_die "检测到其他来源的服务文件 $file"
+    if [ -e "$file" ] && ! grep -qE 'KO Lite V[45]' "$file"; then
+        ko_die "检测到其他来源的服务文件 $file，请先清理冲突服务。"
     fi
 
     tmp=$(mktemp "${file}.XXXXXX")
@@ -3188,7 +2406,7 @@ ko_write_unit() {
         systemd)
             cat > "$tmp" <<EOF
 [Unit]
-Description=KO Lite V4 $name
+Description=KO Lite V5 $name
 After=network.target
 StartLimitIntervalSec=120
 StartLimitBurst=8
@@ -3208,20 +2426,18 @@ NoNewPrivileges=yes
 [Install]
 WantedBy=multi-user.target
 EOF
-
             chmod 644 "$tmp"
             ;;
-
         openrc)
             cat > "$tmp" <<EOF
 #!/sbin/openrc-run
-description="KO Lite V4 $name"
+description="KO Lite V5 $name"
 command="$SELF"
 command_args="$mode"
 directory="$D"
 
 depend() {
-    need net
+    after net
 }
 
 start_pre() {
@@ -3230,10 +2446,7 @@ start_pre() {
     chmod 700 "$R"
 }
 EOF
-
-            if ko_have supervise-daemon ||
-               [ -x /sbin/supervise-daemon ]; then
-
+            if ko_have supervise-daemon || [ -x /sbin/supervise-daemon ]; then
                 cat >> "$tmp" <<EOF
 
 supervisor="supervise-daemon"
@@ -3241,19 +2454,15 @@ respawn_delay=3
 respawn_max=8
 respawn_period=120
 EOF
-
             else
-
                 cat >> "$tmp" <<EOF
 
 command_background=true
 pidfile="/run/ko-$name.pid"
 EOF
             fi
-
             chmod 755 "$tmp"
             ;;
-
         *)
             rm -f "$tmp"
             ko_die "不支持的服务管理环境。"
@@ -3267,87 +2476,63 @@ ko_reload_units() {
     if [ "$INIT" = systemd ]; then
         systemctl daemon-reload || return 1
     fi
-
     return 0
 }
 
 ko_prepare_units() {
     ko_write_unit sing-box --run-core
-
-    if [ -x "$ARGO" ] ||
-       [ -x "$X/argo.new" ]; then
-
+    if [ -x "$ARGO" ] || [ -x "$X/argo.new" ]; then
         ko_write_unit argo --run-argo
     fi
-
     ko_reload_units
 }
 
 ko_wait_argo() {
     local domain i
-
     [ ! -s "$LIVE/argo.token" ] || return 0
 
     i=0
-
-    ko_yellow "正在等待Argo临时域名..."
-
+    ko_yellow "正在等待 Argo 临时域名..."
     while [ "$i" -lt 18 ]; do
-
         domain=$(ko_argo_domain || true)
-
         if [ -n "$domain" ]; then
-
             printf '%s\n' "$domain" > "$R/argo.domain"
-
-            ko_green "Argo临时域名已获取。"
-
+            ko_green "Argo 临时域名已获取: $domain"
             return 0
         fi
-
         sleep 1
-
         i=$((i+1))
     done
 
-    ko_yellow "暂时未获取临时域名，稍后使用 sb -c。"
-
+    ko_yellow "暂时未获取临时域名，稍后使用 sb -c 查看。"
     return 0
 }
 
 # ==============================================================
-# BBR
+# BBR 拥塞控制管理
 # ==============================================================
 
 ko_bbr_status() {
-    cat /proc/sys/net/ipv4/tcp_congestion_control \
-        2>/dev/null || echo unknown
+    cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo unknown
 }
 
 ko_bbr_on() {
     local cc q
-
     if ! ko_have sysctl; then
-        ko_yellow "当前系统没有sysctl。"
+        ko_yellow "当前系统没有 sysctl。"
         return 0
     fi
 
     cc=$(ko_bbr_status)
-
-    q=$(sysctl -n net.core.default_qdisc \
-        2>/dev/null || true)
+    q=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)
 
     if ko_have modprobe; then
         modprobe tcp_bbr >/dev/null 2>&1 || true
         modprobe sch_fq >/dev/null 2>&1 || true
     fi
 
-    if ! sysctl -w \
-        net.ipv4.tcp_congestion_control=bbr \
-        >/dev/null 2>&1; then
-
-        ko_yellow "内核或容器不允许开启BBR，已跳过。"
-
+    if ! sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1; then
+        ko_yellow "内核或容器不允许开启 BBR，已跳过。"
         return 0
     fi
 
@@ -3356,25 +2541,19 @@ ko_bbr_on() {
     fi
 
     mkdir -p /etc/sysctl.d
+    printf '%s\n' 'net.ipv4.tcp_congestion_control = bbr' > "$BBR"
 
-    printf '%s\n' \
-        'net.ipv4.tcp_congestion_control = bbr' > "$BBR"
-
-    if sysctl -w net.core.default_qdisc=fq \
-        >/dev/null 2>&1; then
-
-        printf '%s\n' \
-            'net.core.default_qdisc = fq' >> "$BBR"
+    if sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1; then
+        printf '%s\n' 'net.core.default_qdisc = fq' >> "$BBR"
     fi
 
-    ko_green "BBR已开启。"
+    ko_green "BBR 已开启。"
 }
 
 ko_bbr_off() {
     local cc q
-
     if [ ! -f "$D/.bbr-original" ]; then
-        ko_yellow "没有本脚本保存的原始BBR参数。"
+        ko_yellow "没有本脚本保存的原始 BBR 参数。"
         return 0
     fi
 
@@ -3382,71 +2561,82 @@ ko_bbr_off() {
     q=$(sed -n '2p' "$D/.bbr-original")
 
     if [ -n "$cc" ]; then
-
-        sysctl -w "net.ipv4.tcp_congestion_control=$cc" \
-            >/dev/null 2>&1 ||
+        sysctl -w "net.ipv4.tcp_congestion_control=$cc" >/dev/null 2>&1 ||
             ko_yellow "拥塞控制参数恢复失败。"
     fi
-
     if [ -n "$q" ]; then
-
-        sysctl -w "net.core.default_qdisc=$q" \
-            >/dev/null 2>&1 ||
+        sysctl -w "net.core.default_qdisc=$q" >/dev/null 2>&1 ||
             ko_yellow "队列参数恢复失败。"
     fi
 
     rm -f "$BBR" "$D/.bbr-original"
-
-    ko_green "当前拥塞控制 $(ko_bbr_status)"
+    ko_green "当前拥塞控制: $(ko_bbr_status)"
 }
 
 # ==============================================================
-# 防火墙及端口跳跃
+# 智能防火墙兼容（iptables/ip6tables 自动降级无 comment + ufw + firewalld）
 # ==============================================================
 
-ko_firewall_rule() {
-    local tool action proto port
+ko_ufw_active() {
+    ko_have ufw && ufw status 2>/dev/null | grep -qi '^Status: active'
+}
 
+ko_firewalld_active() {
+    ko_have firewall-cmd && firewall-cmd --state >/dev/null 2>&1
+}
+
+ko_firewall_rule() {
+    local tool action proto port style
     tool="$1"
     action="$2"
     proto="$3"
     port="$4"
-
-    case "$tool" in
-        iptables|ip6tables) ;;
-        *) return 1 ;;
-    esac
-
-    case "$proto" in
-        tcp|udp) ;;
-        *) return 1 ;;
-    esac
+    style="${5:-tagged}"
 
     ko_valid_port "$port" || return 1
+    case "$proto" in tcp|udp) ;; *) return 1 ;; esac
 
-    ko_have "$tool" || return 1
-
-    set -- INPUT \
-        -p "$proto" \
-        --dport "$port" \
-        -m comment \
-        --comment ko-lite-v4 \
-        -j ACCEPT
-
-    case "$action" in
-
-        add)
-            "$tool" -C "$@" >/dev/null 2>&1 ||
-                "$tool" -I "$@" >/dev/null 2>&1
-            ;;
-
-        del)
-            if "$tool" -C "$@" >/dev/null 2>&1; then
-                "$tool" -D "$@" >/dev/null 2>&1 ||
-                    return 1
+    case "$tool" in
+        iptables|ip6tables)
+            ko_have "$tool" || return 1
+            if [ "$style" = tagged ]; then
+                set -- INPUT -p "$proto" --dport "$port" \
+                    -m comment --comment ko-lite-v5 -j ACCEPT
+            else
+                set -- INPUT -p "$proto" --dport "$port" -j ACCEPT
             fi
-            ;;
 
+            case "$action" in
+                add)
+                    "$tool" -C "$@" >/dev/null 2>&1 || "$tool" -I "$@" >/dev/null 2>&1
+                    ;;
+                del)
+                    if "$tool" -C "$@" >/dev/null 2>&1; then
+                        "$tool" -D "$@" >/dev/null 2>&1 || return 1
+                    fi
+                    if [ "$style" = tagged ]; then
+                        "$tool" -D INPUT -p "$proto" --dport "$port"                             -m comment --comment ko-lite-v4 -j ACCEPT >/dev/null 2>&1 || true
+                    fi
+                    ;;
+                *) return 1 ;;
+            esac
+            ;;
+        ufw)
+            ko_have ufw || return 1
+            case "$action" in
+                add) ufw allow in "${port}/${proto}" >/dev/null 2>&1 ;;
+                del) ufw delete allow in "${port}/${proto}" >/dev/null 2>&1 ;;
+                *)   return 1 ;;
+            esac
+            ;;
+        firewalld)
+            ko_firewalld_active || return 1
+            case "$action" in
+                add) firewall-cmd --permanent --add-port="${port}/${proto}" >/dev/null 2>&1 ;;
+                del) firewall-cmd --permanent --remove-port="${port}/${proto}" >/dev/null 2>&1 ;;
+                *)   return 1 ;;
+            esac
+            ;;
         *)
             return 1
             ;;
@@ -3454,199 +2644,164 @@ ko_firewall_rule() {
 }
 
 ko_sync_firewall() {
-    local source old desired next proto port tool
-
+    local source old desired next proto port tool style fwd_changed
     source="$1"
-
     old="$D/ports.list"
     desired="$W/ports.desired"
     next="$W/ports.next"
+    fwd_changed=0
 
     : > "$desired"
     : > "$next"
 
     if [ -s "$source" ]; then
-
         jq -r '
-            .ports |
-            to_entries[] |
-
-            .value as $p |
-
+            .ports | to_entries[] | .value as $p |
             if .key=="2" then empty
-
-            elif .key=="3" or .key=="4" then
-                "udp \($p)"
-
-            elif .key=="6" or .key=="7" then
-                "tcp \($p)", "udp \($p)"
-
-            else
-                "tcp \($p)"
+            elif .key=="3" or .key=="4" then "udp \($p)"
+            elif .key=="6" or .key=="7" then "tcp \($p)", "udp \($p)"
+            else "tcp \($p)"
             end
         ' "$source" > "$desired" || return 1
     fi
 
     while read -r proto port; do
-
         [ -n "$proto" ] || continue
 
         for tool in iptables ip6tables; do
-
             ko_have "$tool" || continue
-
-            if ko_firewall_rule \
-                "$tool" add "$proto" "$port"; then
-
-                printf '%s %s %s\n' \
-                    "$tool" "$proto" "$port" >> "$next"
-            else
-                ko_yellow "无法自动放行 $tool $port/$proto"
+            if ko_firewall_rule "$tool" add "$proto" "$port" tagged; then
+                printf '%s %s %s tagged\n' "$tool" "$proto" "$port" >> "$next"
+            elif ko_firewall_rule "$tool" add "$proto" "$port" plain; then
+                printf '%s %s %s plain\n' "$tool" "$proto" "$port" >> "$next"
             fi
         done
 
+        if ko_ufw_active; then
+            if ko_firewall_rule ufw add "$proto" "$port" plain; then
+                printf 'ufw %s %s plain\n' "$proto" "$port" >> "$next"
+            fi
+        fi
+
+        if ko_firewalld_active; then
+            if ko_firewall_rule firewalld add "$proto" "$port" plain; then
+                printf 'firewalld %s %s plain\n' "$proto" "$port" >> "$next"
+                fwd_changed=1
+            fi
+        fi
     done < "$desired"
 
     if [ -f "$old" ]; then
-
-        while read -r tool proto port; do
-
+        while read -r tool proto port style; do
             [ -n "$tool" ] || continue
-
-            if ! grep -qxF \
-                "$tool $proto $port" "$next"; then
-
-                if ! ko_firewall_rule \
-                    "$tool" del "$proto" "$port"; then
-
-                    printf '%s %s %s\n' \
-                        "$tool" "$proto" "$port" >> "$next"
-
-                    ko_yellow "旧防火墙规则清理失败 $port/$proto"
+            style="${style:-tagged}"
+            if ! grep -qxF "$tool $proto $port $style" "$next"; then
+                if ! ko_firewall_rule "$tool" del "$proto" "$port" "$style"; then
+                    printf '%s %s %s %s\n' "$tool" "$proto" "$port" "$style" >> "$next"
+                    ko_yellow "旧防火墙规则清理失败: $tool $port/$proto"
+                elif [ "$tool" = firewalld ]; then
+                    fwd_changed=1
                 fi
             fi
-
         done < "$old"
+    fi
+
+    if [ "$fwd_changed" = 1 ]; then
+        firewall-cmd --reload >/dev/null 2>&1 || true
     fi
 
     mv -f "$next" "$old" || return 1
 
     if [ -s "$desired" ] && [ ! -s "$old" ]; then
-        ko_yellow "未自动修改防火墙，请检查云安全组或系统防火墙。"
+        ko_yellow "未自动修改系统防火墙（容器无权限或未装防火墙），请确保云安全组已放行对应端口。"
     fi
-
     return 0
 }
 
 ko_jump_rule() {
-    local tool action low high target
-
+    local tool action low high target style
     tool="$1"
     action="$2"
     low="$3"
     high="$4"
     target="$5"
+    style="${6:-strict}"
 
-    case "$tool" in
-        iptables|ip6tables) ;;
-        *) return 1 ;;
-    esac
-
+    case "$tool" in iptables|ip6tables) ;; *) return 1 ;; esac
     ko_have "$tool" || return 1
+    ko_valid_port "$low" && ko_valid_port "$high" && ko_valid_port "$target" || return 1
 
-    ko_valid_port "$low" || return 1
-    ko_valid_port "$high" || return 1
-    ko_valid_port "$target" || return 1
-
-    set -- PREROUTING \
-        -p udp \
-        --dport "$low:$high" \
-        -m addrtype --dst-type LOCAL \
-        -m comment --comment ko-lite-v4-hy2 \
-        -j REDIRECT --to-ports "$target"
+    if [ "$style" = strict ]; then
+        set -- PREROUTING -p udp --dport "$low:$high" \
+            -m addrtype --dst-type LOCAL \
+            -m comment --comment ko-lite-v5-hy2 \
+            -j REDIRECT --to-ports "$target"
+    else
+        set -- PREROUTING -p udp --dport "$low:$high" \
+            -j REDIRECT --to-ports "$target"
+    fi
 
     case "$action" in
-
-        add)
-            "$tool" -t nat -C "$@" >/dev/null 2>&1 ||
-                "$tool" -t nat -I "$@" >/dev/null 2>&1
-            ;;
-
+        add) "$tool" -t nat -C "$@" >/dev/null 2>&1 || "$tool" -t nat -I "$@" >/dev/null 2>&1 ;;
         del)
             if "$tool" -t nat -C "$@" >/dev/null 2>&1; then
-                "$tool" -t nat -D "$@" >/dev/null 2>&1 ||
-                    return 1
+                "$tool" -t nat -D "$@" >/dev/null 2>&1 || return 1
+            fi
+            if [ "$style" = strict ]; then
+                "$tool" -t nat -D PREROUTING -p udp --dport "$low:$high"                     -m addrtype --dst-type LOCAL                     -m comment --comment ko-lite-v4-hy2                     -j REDIRECT --to-ports "$target" >/dev/null 2>&1 || true
             fi
             ;;
-
-        *)
-            return 1
-            ;;
+        *) return 1 ;;
     esac
 }
 
 ko_sync_jump() {
-    local source low high target tool a b c next
-
+    local source low high target tool a b c style next
     source="$1"
     next="$W/jump.next"
-
     : > "$next"
 
-    if [ -s "$source" ] &&
-       jq -e '
-           .jump!=null and .ports["3"]!=null
-       ' "$source" >/dev/null; then
-
+    if [ -s "$source" ] && jq -e '.jump!=null and .ports["3"]!=null' "$source" >/dev/null; then
         low=$(jq -r '.jump.low' "$source")
         high=$(jq -r '.jump.high' "$source")
         target=$(jq -r '.ports["3"]' "$source")
 
         for tool in iptables ip6tables; do
-
-            if ko_jump_rule \
-                "$tool" add "$low" "$high" "$target"; then
-
-                printf '%s %s %s %s\n' \
-                    "$tool" "$low" "$high" "$target" >> "$next"
+            ko_have "$tool" || continue
+            if ko_jump_rule "$tool" add "$low" "$high" "$target" strict; then
+                printf '%s %s %s %s strict\n' "$tool" "$low" "$high" "$target" >> "$next"
+            elif ko_jump_rule "$tool" add "$low" "$high" "$target" plain; then
+                printf '%s %s %s %s plain\n' "$tool" "$low" "$high" "$target" >> "$next"
             fi
         done
 
         if [ ! -s "$next" ]; then
-            ko_red "当前环境不支持HY2端口跳跃。"
+            ko_red "当前内核或容器不支持 NAT PREROUTING，无法启用 HY2 端口跳跃。"
             return 1
         fi
     fi
 
     if [ -f "$D/jump.list" ]; then
-
-        while read -r tool a b c; do
-
+        while read -r tool a b c style; do
             [ -n "$tool" ] || continue
-
-            if ! grep -qxF "$tool $a $b $c" "$next"; then
-
-                ko_jump_rule "$tool" del "$a" "$b" "$c" ||
+            style="${style:-strict}"
+            if ! grep -qxF "$tool $a $b $c $style" "$next"; then
+                ko_jump_rule "$tool" del "$a" "$b" "$c" "$style" ||
                     ko_yellow "旧端口跳跃规则清理失败。"
             fi
-
         done < "$D/jump.list"
     fi
 
     mv -f "$next" "$D/jump.list" || return 1
-
     return 0
 }
 
 # ==============================================================
-# 日志、双层守护
+# 日志原地轮转（保留 Argo 临时域名）与双层守护（深度修复 Alpine LXC crond）
 # ==============================================================
 
 ko_log_event() {
-    printf '[%s] %s\n' \
-        "$(date '+%Y-%m-%d %H:%M:%S')" \
-        "$*" >> "$WLOG"
-
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$WLOG"
     if [ "$(wc -l < "$WLOG")" -gt 50 ]; then
         tail -n 50 "$WLOG" > "$W/watch.log"
         mv -f "$W/watch.log" "$WLOG"
@@ -3655,33 +2810,99 @@ ko_log_event() {
 
 ko_rotate() {
     local file size
-
     file="$1"
-
     [ -f "$file" ] || return 0
 
     size=$(wc -c < "$file")
-
     if [ "$size" -gt 262144 ]; then
-
-        tail -n 100 "$file" > "$W/log.tail"
-
+        if [ "$file" = "$ALOG" ]; then
+            {
+                grep -E 'trycloudflare\.com' "$file" 2>/dev/null | tail -n 2
+                tail -n 100 "$file" 2>/dev/null
+            } > "$W/log.tail"
+        else
+            tail -n 100 "$file" > "$W/log.tail"
+        fi
         cat "$W/log.tail" > "$file"
-
         rm -f "$W/log.tail"
     fi
-
     return 0
 }
 
+ko_crond_running() {
+    local pdir comm
+    if ko_have pidof && pidof crond >/dev/null 2>&1; then
+        return 0
+    fi
+    for pdir in /proc/[0-9]*; do
+        [ -r "$pdir/comm" ] || continue
+        comm=$(cat "$pdir/comm" 2>/dev/null || true)
+        if [ "$comm" = "crond" ] || [ "$comm" = "cron" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+ko_write_cron_entry() {
+    local cron line
+    line="* * * * * $SELF -w >/dev/null 2>&1"
+    cron="$W/cron.old"
+
+    mkdir -p /etc/crontabs /var/spool/cron 2>/dev/null || true
+    chmod 700 /etc/crontabs 2>/dev/null || true
+    if [ ! -e /var/spool/cron/crontabs ] && [ ! -L /var/spool/cron/crontabs ]; then
+        ln -s /etc/crontabs /var/spool/cron/crontabs 2>/dev/null || true
+    fi
+
+    if ko_have crontab; then
+        if ! crontab -l > "$cron" 2>/dev/null; then
+            if [ -s /etc/crontabs/root ]; then
+                cp /etc/crontabs/root "$cron" 2>/dev/null || : > "$cron"
+            else
+                : > "$cron"
+            fi
+        fi
+        awk '!/\/usr\/local\/lib\/ko-sb\/sb\.sh -w/' "$cron" > "$W/cron.new" || return 1
+        printf '%s\n' "$line" >> "$W/cron.new"
+        if crontab "$W/cron.new" 2>/dev/null; then
+            return 0
+        fi
+    fi
+
+    if [ -d /etc/crontabs ]; then
+        if [ -f /etc/crontabs/root ]; then
+            awk '!/\/usr\/local\/lib\/ko-sb\/sb\.sh -w/' /etc/crontabs/root > "$W/cron.new" || return 1
+        else
+            : > "$W/cron.new"
+        fi
+        printf '%s\n' "$line" >> "$W/cron.new"
+        chmod 600 "$W/cron.new"
+        mv -f "$W/cron.new" /etc/crontabs/root || return 1
+        return 0
+    fi
+
+    return 1
+}
+
+ko_remove_cron_entry() {
+    if ko_have crontab && crontab -l > "$W/cron.old" 2>/dev/null; then
+        awk '!/\/usr\/local\/lib\/ko-sb\/sb\.sh -w/' "$W/cron.old" > "$W/cron.new" || true
+        crontab "$W/cron.new" 2>/dev/null || true
+    fi
+    if [ -f /etc/crontabs/root ]; then
+        awk '!/\/usr\/local\/lib\/ko-sb\/sb\.sh -w/' /etc/crontabs/root > "$W/cron.new" || true
+        chmod 600 "$W/cron.new" 2>/dev/null || true
+        mv -f "$W/cron.new" /etc/crontabs/root 2>/dev/null || true
+    fi
+    rm -f /etc/local.d/ko-lite-crond.start 2>/dev/null || true
+}
+
 ko_guard_enable() {
-    local cron
-
     if [ "$INIT" = systemd ]; then
-
         cat > /etc/systemd/system/ko-lite-watch.service <<EOF
 [Unit]
-Description=KO Lite V4 watchdog
+Description=KO Lite V5 watchdog
 
 [Service]
 Type=oneshot
@@ -3690,7 +2911,7 @@ EOF
 
         cat > /etc/systemd/system/ko-lite-watch.timer <<EOF
 [Unit]
-Description=KO Lite V4 periodic watchdog
+Description=KO Lite V5 periodic watchdog
 
 [Timer]
 OnBootSec=60s
@@ -3702,102 +2923,115 @@ WantedBy=timers.target
 EOF
 
         systemctl daemon-reload || return 1
+        systemctl enable --now ko-lite-watch.timer >/dev/null || return 1
+        touch "$D/.guard"
+        return 0
+    fi
 
-        systemctl enable --now \
-            ko-lite-watch.timer >/dev/null ||
-            return 1
+    # OpenRC / 精简 Alpine LXC 增强巡检启用流程
+    if ! ko_write_cron_entry; then
+        ko_yellow "无法写入定时任务（缺少 crontab 与 /etc/crontabs 目录）。"
+        return 1
+    fi
 
-    else
-        ko_have crontab || return 1
-
-        cron="$W/cron.old"
-
-        if ! crontab -l > "$cron" 2>/dev/null; then
-
-            if [ -s /etc/crontabs/root ]; then
-                cp /etc/crontabs/root "$cron" || return 1
-            else
-                : > "$cron"
-            fi
+    if [ "$INIT" = openrc ]; then
+        # 精简 Alpine 容器常缺失 busybox-openrc 导致无 /etc/init.d/crond
+        if [ ! -f /etc/init.d/crond ] && ko_have apk; then
+            ko_yellow "检测到缺少 /etc/init.d/crond，尝试补装 busybox-openrc..."
+            ko_apk_add busybox-openrc >/dev/null 2>&1 || true
         fi
 
-        awk '!/\/usr\/local\/lib\/ko-sb\/sb.sh -w/' \
-            "$cron" > "$W/cron.new" ||
-            return 1
+        if [ -f /etc/init.d/crond ]; then
+            rc-update add crond default >/dev/null 2>&1 || true
+            if ! ko_crond_running; then
+                rc-service crond zap >/dev/null 2>&1 || true
+                rc-service crond start >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
 
-        printf '%s\n' \
-            "* * * * * $SELF -w >/dev/null 2>&1" \
-            >> "$W/cron.new"
+    # 容器兜底：若 OpenRC 无法接管或缺少服务脚本，直接后台拉起 BusyBox crond
+    if ! ko_crond_running && ko_have crond; then
+        ko_yellow "使用轻量兜底模式启动 crond 守护..."
+        crond -b -c /etc/crontabs >/dev/null 2>&1 || crond -b >/dev/null 2>&1 || true
+        if ko_crond_running && [ -d /etc/local.d ]; then
+            cat > /etc/local.d/ko-lite-crond.start <<'EOF'
+#!/bin/sh
+if ! pidof crond >/dev/null 2>&1 && command -v crond >/dev/null 2>&1; then
+    crond -b -c /etc/crontabs >/dev/null 2>&1 || crond -b >/dev/null 2>&1 || true
+fi
+EOF
+            chmod 755 /etc/local.d/ko-lite-crond.start 2>/dev/null || true
+            rc-update add local default >/dev/null 2>&1 || true
+        fi
+    fi
 
-        crontab "$W/cron.new" || return 1
-
-        rc-update add crond default \
-            >/dev/null 2>&1 || return 1
-
-        rc-service crond start >/dev/null 2>&1 ||
-            rc-service crond status >/dev/null 2>&1 ||
-            return 1
+    if ! ko_crond_running; then
+        ko_yellow "系统未运行 crond/cron 服务且无法自动拉起，请检查容器 cron 组件。"
+        return 1
     fi
 
     touch "$D/.guard"
-
     return 0
 }
 
 ko_guard_disable() {
     if [ "$INIT" = systemd ]; then
-
-        systemctl disable --now \
-            ko-lite-watch.timer >/dev/null 2>&1 || true
-
-    elif ko_have crontab; then
-
-        if crontab -l > "$W/cron.old" 2>/dev/null; then
-
-            awk '!/\/usr\/local\/lib\/ko-sb\/sb.sh -w/' \
-                "$W/cron.old" > "$W/cron.new" ||
-                return 1
-
-            crontab "$W/cron.new" || return 1
-        fi
+        systemctl disable --now ko-lite-watch.timer >/dev/null 2>&1 || true
     fi
-
+    ko_remove_cron_entry
     rm -f "$D/.guard"
-
     return 0
 }
 
-ko_watch_one() {
-    local name pid old now last
+ko_guard_status() {
+    if [ ! -f "$D/.guard" ]; then
+        echo "未开启"
+        return 0
+    fi
+    if [ "$INIT" = systemd ]; then
+        if systemctl is-active ko-lite-watch.timer >/dev/null 2>&1; then
+            echo "已开启 (systemd 秒级+定时)"
+        else
+            echo "已配置但 timer 未激活"
+        fi
+    else
+        if ko_crond_running; then
+            echo "已开启 (OpenRC 秒级+每分钟)"
+        else
+            echo "已配置但 crond 未运行"
+        fi
+    fi
+}
 
+ko_watch_one() {
+    local name pid old now last respawn_t
     name="$1"
 
     ko_registered "$name" || return 0
-
     pid=$(ko_pid "$name" || true)
 
     if [ -n "$pid" ]; then
-
         old=$(cat "$R/$name.last" 2>/dev/null || true)
-
         if [ -n "$old" ] && [ "$pid" != "$old" ]; then
-            ko_log_event "$name 进程变化 $old -> $pid"
+            respawn_t=""
+            if [ -d "/proc/$pid" ]; then
+                respawn_t=$(date -r "/proc/$pid" '+%H:%M:%S' 2>/dev/null || true)
+            fi
+            if [ -n "$respawn_t" ]; then
+                ko_log_event "[第一层秒级守护] $name 异常退出后已自动拉起 (PID $old -> $pid | $respawn_t)"
+            else
+                ko_log_event "[第一层秒级守护] $name 异常退出后已自动拉起 (PID $old -> $pid)"
+            fi
         fi
-
         printf '%s\n' "$pid" > "$R/$name.last"
-
         rm -f "$R/$name.retry"
-
         return 0
     fi
 
     now=$(date +%s)
-
     last=$(cat "$R/$name.retry" 2>/dev/null || echo 0)
-
-    case "$last" in
-        ''|*[!0-9]*) last=0 ;;
-    esac
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
 
     if [ $((now-last)) -lt 180 ]; then
         return 0
@@ -3805,12 +3039,11 @@ ko_watch_one() {
 
     printf '%s\n' "$now" > "$R/$name.retry"
 
-    if ko_service "$name" restart >/dev/null 2>&1 &&
-       ko_wait_service "$name"; then
-
-        ko_log_event "$name 已自动恢复运行。"
+    if ko_service "$name" restart >/dev/null 2>&1 && ko_wait_service "$name"; then
+        pid=$(ko_pid "$name" || true)
+        ko_log_event "[第二层定时巡检] 检测到 $name 进程退出，已自动重启恢复 (新 PID ${pid:-unknown})。"
     else
-        ko_log_event "$name 自动恢复失败，请检查日志。"
+        ko_log_event "[第二层定时巡检] $name 自动恢复失败，请检查日志。"
     fi
 
     return 0
@@ -3818,157 +3051,104 @@ ko_watch_one() {
 
 ko_watchdog() {
     local latest old
-
     [ -f "$D/.guard" ] || return 0
-
     [ -s "$STATE" ] || return 0
 
     if [ "$(jq -r '.running' "$STATE")" = true ]; then
         ko_watch_one sing-box
     fi
 
-    if jq -e '
-        .ports["2"]!=null and .argo.running
-    ' "$STATE" >/dev/null; then
-
+    if jq -e '.ports["2"]!=null and .argo.running' "$STATE" >/dev/null; then
         ko_watch_one argo
-
         if [ ! -s "$LIVE/argo.token" ]; then
-
             latest=$(ko_argo_domain || true)
-
             old=$(cat "$R/argo.domain" 2>/dev/null || true)
-
-            if [ -n "$latest" ] &&
-               [ "$latest" != "$old" ]; then
-
+            if [ -n "$latest" ] && [ "$latest" != "$old" ]; then
                 if ko_urls; then
-                    ko_log_event "Argo临时域名及订阅已刷新。"
+                    ko_log_event "[Argo域名同步] 临时域名变更为 $latest，订阅已自动刷新。"
                 fi
             fi
         fi
     fi
 
     if [ ! -f "$R/firewall-restored" ]; then
-
         ko_sync_firewall "$STATE" || true
         ko_sync_jump "$STATE" || true
-
         touch "$R/firewall-restored"
     fi
 
     ko_rotate "$LOG"
     ko_rotate "$ALOG"
-
     return 0
 }
 
 # ==============================================================
-# 事务、锁、备份及回滚
+# 事务、并发锁、备份与自动回滚
 # ==============================================================
 
 ko_lock() {
     local pid
-
     if ! mkdir "$R/lock" 2>/dev/null; then
-
         pid=$(cat "$R/lock/pid" 2>/dev/null || true)
-
         case "$pid" in
-            ''|*[!0-9]*)
-                return 1
-                ;;
-            *)
-                if kill -0 "$pid" 2>/dev/null; then
-                    return 1
-                fi
-                ;;
+            ''|*[!0-9]*) return 1 ;;
+            *) kill -0 "$pid" 2>/dev/null && return 1 ;;
         esac
-
         rm -f "$R/lock/pid"
-
         rmdir "$R/lock" 2>/dev/null || return 1
-
         mkdir "$R/lock" 2>/dev/null || return 1
     fi
-
     LOCKED=1
-
     printf '%s\n' "$$" > "$R/lock/pid"
 }
 
 ko_backup() {
     local dest
-
     [ -d "$LIVE" ] || ko_die "没有可以备份的配置。"
 
     dest="/root/ko-backup-$(date +%Y%m%d-%H%M%S)-$$"
-
     mkdir -p "$dest"
     chmod 700 "$dest"
 
-    cp -a "$LIVE" "$dest/live" ||
-        ko_die "配置备份失败。"
-
-    if [ -f "$SUB" ]; then
-        cp "$SUB" "$dest/sub.txt"
-    fi
+    cp -a "$LIVE" "$dest/live" || ko_die "配置备份失败。"
+    [ -f "$SUB" ] && cp "$SUB" "$dest/sub.txt"
 
     ko_green "已备份到 $dest"
-
-    ko_yellow "备份包含私钥及访问凭据。"
+    ko_yellow "备份包含私钥及访问凭据，请妥善保管。"
 }
 
 ko_stage() {
     N="$W/live"
-
     mkdir -p "$N"
-
     if [ -d "$LIVE" ]; then
-        cp -a "$LIVE/." "$N/" ||
-            ko_die "复制原配置失败。"
+        cp -a "$LIVE/." "$N/" || ko_die "复制原配置失败。"
     fi
-
     S="$N/state.json"
     K="$N/config.json"
-
     CORE="$BIN"
 }
 
 ko_rollback() {
-    ko_yellow "正在尝试恢复修改前的配置..."
+    ko_yellow "检测到异常，正在自动恢复修改前的配置..."
 
-    if [ "$CORE_RESTART" = 1 ]; then
-        ko_service sing-box stop >/dev/null 2>&1 || true
-    fi
-
-    if [ "$ARGO_RESTART" = 1 ]; then
-        ko_service argo stop >/dev/null 2>&1 || true
-    fi
+    [ "$CORE_RESTART" = 1 ] && ko_service sing-box stop >/dev/null 2>&1 || true
+    [ "$ARGO_RESTART" = 1 ] && ko_service argo stop >/dev/null 2>&1 || true
 
     if [ -d "$W/previous" ]; then
-
-        if [ -d "$LIVE" ]; then
-            mv "$LIVE" "$W/failed" || KEEP_TEMP=1
-        fi
-
+        [ -d "$LIVE" ] && { mv "$LIVE" "$W/failed" || KEEP_TEMP=1; }
         mv "$W/previous" "$LIVE" || KEEP_TEMP=1
-
     elif [ -f "$W/new-live" ] && [ -d "$LIVE" ]; then
-
         mv "$LIVE" "$W/failed" || KEEP_TEMP=1
     fi
 
     if [ -f "$X/core.old" ]; then
         mv -f "$X/core.old" "$BIN" || KEEP_TEMP=1
-
     elif [ -f "$X/core-created" ]; then
         rm -f "$BIN"
     fi
 
     if [ -f "$X/argo.old" ]; then
         mv -f "$X/argo.old" "$ARGO" || KEEP_TEMP=1
-
     elif [ -f "$X/argo-created" ]; then
         rm -f "$ARGO"
     fi
@@ -3981,36 +3161,27 @@ ko_rollback() {
         ko_sync_firewall "$W/empty" || true
     fi
 
-    if [ "$OLD_CORE" = 1 ] &&
-       [ "$CORE_RESTART" = 1 ]; then
-
+    if [ "$OLD_CORE" = 1 ] && [ "$CORE_RESTART" = 1 ]; then
         ko_service sing-box enable >/dev/null 2>&1 || true
-
-        ko_service sing-box start >/dev/null 2>&1 ||
-            KEEP_TEMP=1
+        ko_service sing-box start >/dev/null 2>&1 || KEEP_TEMP=1
     fi
 
-    if [ "$OLD_ARGO" = 1 ] &&
-       [ "$ARGO_RESTART" = 1 ]; then
-
+    if [ "$OLD_ARGO" = 1 ] && [ "$ARGO_RESTART" = 1 ]; then
         ko_service argo enable >/dev/null 2>&1 || true
-
-        ko_service argo start >/dev/null 2>&1 ||
-            KEEP_TEMP=1
+        ko_service argo start >/dev/null 2>&1 || KEEP_TEMP=1
     fi
 
     TRANSACTION=0
 
     if [ "$KEEP_TEMP" = 1 ]; then
-        ko_red "恢复未完成，请保留 $W 和 $X"
+        ko_red "自动恢复未完全成功，请保留临时现场: $W 和 $X"
     else
-        ko_yellow "已执行配置恢复。"
+        ko_yellow "已回滚至修改前状态。"
     fi
 }
 
 ko_cleanup() {
     local rc
-
     rc=$?
 
     trap - EXIT INT TERM HUP
@@ -4025,22 +3196,11 @@ ko_cleanup() {
     fi
 
     if [ "$KEEP_TEMP" = 0 ]; then
-
-        case "$W" in
-            "$D"/.transaction.*)
-                rm -rf "$W"
-                ;;
-        esac
-
-        case "$X" in
-            "$L"/.stage.*)
-                rm -rf "$X"
-                ;;
-        esac
+        case "$W" in "$D"/.transaction.*) rm -rf "$W" ;; esac
+        case "$X" in "$L"/.stage.*)       rm -rf "$X" ;; esac
     fi
 
     if [ "$LOCKED" = 1 ]; then
-
         rm -f "$R/lock/pid"
         rmdir "$R/lock" 2>/dev/null
     fi
@@ -4050,14 +3210,9 @@ ko_cleanup() {
 
 ko_begin() {
     if ! ko_lock; then
-
         case "${1:-}" in
-            -w|--watchdog)
-                exit 0
-                ;;
-            *)
-                ko_die "另一个管理任务正在执行。"
-                ;;
+            -w|--watchdog) exit 0 ;;
+            *) ko_die "另一个管理任务正在执行，请稍后再试。" ;;
         esac
     fi
 
@@ -4068,37 +3223,25 @@ ko_begin() {
 
     W=$(mktemp -d "$D/.transaction.XXXXXX")
     X=$(mktemp -d "$L/.stage.XXXXXX")
-
     chmod 700 "$W" "$X"
 }
 
 ko_deploy_binary() {
     local source dest backup marker
-
-    source="$1"
-    dest="$2"
-    backup="$3"
-    marker="$4"
+    source="$1"; dest="$2"; backup="$3"; marker="$4"
 
     [ -f "$source" ] || return 0
-
-    if [ -L "$dest" ]; then
-        ko_die "核心目标不能是软链接。"
-    fi
+    [ ! -L "$dest" ] || ko_die "核心目标不能是软链接。"
 
     if [ -f "$dest" ]; then
-
         ln "$dest" "$backup" 2>/dev/null ||
             cp -p "$dest" "$backup" ||
             ko_die "原核心备份失败。"
-
     else
         touch "$marker"
     fi
 
-    mv -f "$source" "$dest" ||
-        ko_die "核心原子替换失败。"
-
+    mv -f "$source" "$dest" || ko_die "核心原子替换失败。"
     chmod 700 "$dest"
 }
 
@@ -4106,418 +3249,362 @@ ko_commit() {
     local want_core want_argo old_argo_port new_argo_port
 
     ko_prepare_keys
-
     ko_render_config
 
     want_core=$(ko_get '.running')
-
-    want_argo=$(ko_get '
-        .ports["2"]!=null and .argo.running
-    ')
+    want_argo=$(ko_get '.ports["2"]!=null and .argo.running')
 
     CORE_RESTART="$FORCE_CORE"
     ARGO_RESTART="$FORCE_ARGO"
 
-    if [ ! -f "$CONFIG" ] ||
-       ! cmp -s "$K" "$CONFIG" ||
-       [ -f "$X/core.new" ]; then
-
+    if [ ! -f "$CONFIG" ] || ! cmp -s "$K" "$CONFIG" || [ -f "$X/core.new" ]; then
         CORE_RESTART=1
     fi
 
     if [ ! -f "$STATE" ]; then
-
         NEW_INSTALL=1
         CORE_RESTART=1
-
-        if [ "$want_argo" = true ]; then
-            ARGO_RESTART=1
-        fi
-
+        [ "$want_argo" = true ] && ARGO_RESTART=1
     else
-
-        if [ "$(jq -r '.running' "$STATE")" != "$want_core" ]; then
-            CORE_RESTART=1
-        fi
-
+        [ "$(jq -r '.running' "$STATE")" != "$want_core" ] && CORE_RESTART=1
         old_argo_port=$(jq -r '.ports["2"] // empty' "$STATE")
         new_argo_port=$(ko_get '.ports["2"] // empty')
-
-        if [ "$old_argo_port" != "$new_argo_port" ]; then
-            ARGO_RESTART=1
-        fi
-
-        if [ "$(jq -r '
-            .ports["2"]!=null and .argo.running
-        ' "$STATE")" != "$want_argo" ]; then
-            ARGO_RESTART=1
-        fi
+        [ "$old_argo_port" != "$new_argo_port" ] && ARGO_RESTART=1
+        [ "$(jq -r '.ports["2"]!=null and .argo.running' "$STATE")" != "$want_argo" ] && ARGO_RESTART=1
     fi
 
     if [ "$CORE_RESTART" = 1 ]; then
-
         ko_yellow "正在校验完整核心配置..."
-
         if "$CORE" check -c "$K"; then
             ko_green "配置校验通过。"
         else
-            ko_die "配置校验失败，正式配置未修改。"
+            ko_die "配置校验失败，正式配置未被修改。"
         fi
     fi
 
     ko_prepare_units
 
-    if ko_running sing-box; then
-        OLD_CORE=1
-    fi
-
-    if ko_running argo; then
-        OLD_ARGO=1
-    fi
+    ko_running sing-box && OLD_CORE=1
+    ko_running argo && OLD_ARGO=1
 
     TRANSACTION=1
 
-    if [ "$ARGO_RESTART" = 1 ] &&
-       [ "$OLD_ARGO" = 1 ]; then
-
-        ko_service argo stop ||
-            ko_die "停止原Argo服务失败。"
+    if [ "$ARGO_RESTART" = 1 ] && [ "$OLD_ARGO" = 1 ]; then
+        ko_service argo stop || ko_die "停止原 Argo 服务失败。"
+    fi
+    if [ "$CORE_RESTART" = 1 ] && [ "$OLD_CORE" = 1 ]; then
+        ko_service sing-box stop || ko_die "停止原核心失败。"
     fi
 
-    if [ "$CORE_RESTART" = 1 ] &&
-       [ "$OLD_CORE" = 1 ]; then
-
-        ko_service sing-box stop ||
-            ko_die "停止原核心失败。"
-    fi
-
-    ko_deploy_binary \
-        "$X/core.new" \
-        "$BIN" \
-        "$X/core.old" \
-        "$X/core-created"
-
-    ko_deploy_binary \
-        "$X/argo.new" \
-        "$ARGO" \
-        "$X/argo.old" \
-        "$X/argo-created"
+    ko_deploy_binary "$X/core.new" "$BIN" "$X/core.old" "$X/core-created"
+    ko_deploy_binary "$X/argo.new" "$ARGO" "$X/argo.old" "$X/argo-created"
 
     if [ -d "$LIVE" ]; then
-
-        mv "$LIVE" "$W/previous" ||
-            ko_die "移动原配置失败。"
-
+        mv "$LIVE" "$W/previous" || ko_die "备份原配置目录失败。"
     else
         touch "$W/new-live"
     fi
 
-    mv "$N" "$LIVE" ||
-        ko_die "配置提交失败。"
-
+    mv "$N" "$LIVE" || ko_die "配置原子提交失败。"
     S="$STATE"
     K="$CONFIG"
     CORE="$BIN"
 
     if [ "$CORE_RESTART" = 1 ]; then
-
         if [ "$want_core" = true ]; then
-
-            ko_service sing-box enable >/dev/null ||
-                ko_die "核心开机自启设置失败。"
-
-            ko_service sing-box start ||
-                ko_die "核心服务启动失败。"
-
-            ko_wait_service sing-box ||
-                ko_die "核心未稳定运行，请检查 $LOG"
-
+            ko_service sing-box enable >/dev/null || ko_die "核心开机自启设置失败。"
+            ko_service sing-box start || ko_die "核心服务启动失败。"
+            ko_wait_service sing-box || ko_die "核心未稳定运行，请检查 $LOG"
         else
-            ko_service sing-box disable \
-                >/dev/null 2>&1 || true
-
+            ko_service sing-box disable >/dev/null 2>&1 || true
             rm -f "$R/sing-box.last"
         fi
     fi
 
     if [ "$ARGO_RESTART" = 1 ]; then
-
         if [ "$want_argo" = true ]; then
-
-            ko_service argo enable >/dev/null ||
-                ko_die "Argo自启设置失败。"
-
-            ko_service argo start ||
-                ko_die "Argo服务启动失败。"
-
-            ko_wait_service argo ||
-                ko_die "Argo运行失败，请检查 $ALOG"
-
+            ko_service argo enable >/dev/null || ko_die "Argo 自启设置失败。"
+            ko_service argo start || ko_die "Argo 服务启动失败。"
+            ko_wait_service argo || ko_die "Argo 运行失败，请检查 $ALOG"
             ko_wait_argo
-
         elif ko_registered argo; then
-
             ko_service argo disable >/dev/null 2>&1 || true
-
             rm -f "$R/argo.last" "$R/argo.domain"
         fi
     fi
 
-    ko_sync_jump "$STATE" ||
-        ko_die "端口跳跃配置失败。"
-
-    ko_sync_firewall "$STATE" ||
-        ko_yellow "防火墙配置未完全生效。"
+    ko_sync_jump "$STATE" || ko_die "HY2 端口跳跃配置失败。"
+    ko_sync_firewall "$STATE" || ko_yellow "防火墙配置未完全生效。"
 
     TRANSACTION=0
 
     if ! ko_urls; then
-        ko_yellow "核心配置已生效，订阅刷新失败。"
+        ko_yellow "核心配置已生效，但订阅刷新失败。"
     fi
 
-    ko_green "配置已保存。"
+    ko_green "配置已保存并生效。"
 }
 
 # ==============================================================
-# 服务健康检查与单线程测速
+# 健康自检（含抗探测合规检查）与 Auto-DoH 轻量级测速
 # ==============================================================
 
+ko_cf_doh_probe() {
+    local code
+    code=$(curl -s --max-time 4 \
+        --resolve "dns.google:443:8.8.8.8" \
+        --doh-url "https://dns.google/dns-query" \
+        -o /dev/null -w '%{http_code}' \
+        'https://speed.cloudflare.com/__down?bytes=1000' 2>/dev/null || true)
+    if [ "$code" = "200" ]; then
+        echo "v4"
+        return 0
+    fi
+    code=$(curl -s --max-time 4 \
+        --resolve "dns.google:443:[2001:4860:4860::8888]" \
+        --doh-url "https://dns.google/dns-query" \
+        -o /dev/null -w '%{http_code}' \
+        'https://speed.cloudflare.com/__down?bytes=1000' 2>/dev/null || true)
+    if [ "$code" = "200" ]; then
+        echo "v6"
+        return 0
+    fi
+    return 1
+}
+
 ko_health() {
-    local n tag p trans code
+    local n tag p trans out code ms doh_type doh_srv via risk
 
     echo
-
-    ko_green "================ 节点运行自检 ================"
-
-    echo "sing-box $(ko_service_status sing-box)"
-    echo "Argo $(ko_service_status argo)"
-    echo "BBR $(ko_bbr_status)"
-
+    ko_green "================ 节点运行与合规自检 ================"
+    echo "sing-box   $(ko_service_status sing-box)"
+    echo "Argo       $(ko_service_status argo)"
+    echo "自动守护   $(ko_guard_status)"
+    echo "BBR        $(ko_bbr_status)"
     ko_line
 
     ko_memory_details
-
     ko_line
 
     if [ -s "$STATE" ]; then
-
-        jq -r '
-            .ports |
-            to_entries[] |
-            "\(.key) \(.value)"
-        ' "$STATE" > "$W/active.ports"
-
+        jq -r '.ports | to_entries[] | "\(.key) \(.value)"' "$STATE" > "$W/active.ports"
         while read -r n p; do
-
             tag=$(ko_tag "$n")
             trans=$(ko_transport "$n")
-
             if ko_listening "$p" "$trans"; then
-
-                printf '%-20s %-6s %-5s %s\n' \
-                    "$tag" "$p" "$trans" "已监听"
-
+                printf '%-20s %-6s %-5s %s\n' "$tag" "$p" "$trans" "监听正常"
             else
-
-                printf '%-20s %-6s %-5s %s\n' \
-                    "$tag" "$p" "$trans" "未检测到监听"
+                printf '%-20s %-6s %-5s %s\n' "$tag" "$p" "$trans" "未检测到监听"
             fi
-
         done < "$W/active.ports"
     fi
 
     ko_line
 
-    code=$(curl -s \
-        --max-time 5 \
-        -o /dev/null \
-        -w '%{http_code}' \
-        https://www.gstatic.com/generate_204 || true)
-
-    echo "Google出口 HTTP ${code:-000}"
-
-    code=$(curl -s \
-        --max-time 5 \
-        -o /dev/null \
-        -w '%{http_code}' \
-        'https://speed.cloudflare.com/__down?bytes=1000' ||
-        true)
-
-    echo "Cloudflare出口 HTTP ${code:-000}"
-
-    if [ -s "$STATE" ] &&
-       jq -e '.ports["6"]!=null' "$STATE" >/dev/null; then
-        ko_yellow "当前启用SOCKS5，请确认公网访问范围。"
+    out=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}|%{time_starttransfer}' \
+        https://www.gstatic.com/generate_204 2>/dev/null || true)
+    code="${out%%|*}"
+    ms=$(awk -v t="${out#*|}" 'BEGIN{printf "%.0f", (t+0)*1000}')
+    if [ "$code" = "204" ] || [ "$code" = "200" ]; then
+        ko_green "Google 204 出口   畅通 (HTTP $code | ${ms} ms)"
+    else
+        ko_yellow "Google 204 出口   异常 (HTTP ${code:-000})"
     fi
 
-    ko_yellow "本机监听和出口测试不代表客户端端到端连接结果。"
+    doh_type="local"
+    doh_srv=""
+    if [ -s "$STATE" ]; then
+        doh_type=$(jq -r '.dns.servers[0].type // "local"' "$STATE" 2>/dev/null || echo local)
+        doh_srv=$(jq -r '.dns.servers[0].server // empty' "$STATE" 2>/dev/null || true)
+    fi
 
-    ko_green "================================================"
+    code=$(curl -s --max-time 4 -o /dev/null -w '%{http_code}' \
+        'https://speed.cloudflare.com/__down?bytes=1000' 2>/dev/null || true)
+    if [ "$code" = "200" ]; then
+        ko_green "Cloudflare 出口   直连畅通 (HTTP 200)"
+    else
+        via=$(ko_cf_doh_probe || true)
+        if [ -n "$via" ]; then
+            if [ "$doh_type" = "https" ]; then
+                ko_green "Cloudflare 出口   系统 DNS 受限，节点已启用 DoH ($doh_srv) 绕过"
+            else
+                ko_yellow "Cloudflare 出口   系统 53 DNS 受限但 DoH 可用（建议进菜单 12 开启 DoH）"
+            fi
+        else
+            ko_yellow "Cloudflare 出口   暂不可达 (HTTP ${code:-000})"
+        fi
+    fi
 
+    ko_line
+    risk=0
+    if [ -s "$STATE" ]; then
+        if jq -e '.ports["5"]!=null and .any.mode=="selfsigned"' "$STATE" >/dev/null 2>&1; then
+            ko_yellow "抗探测告警: AnyTLS 正在使用自签假证书，建议进菜单 6 -> 7 切换为 Reality 或真实证书。"
+            risk=1
+        fi
+        if jq -e '.ports["6"]!=null' "$STATE" >/dev/null 2>&1; then
+            ko_yellow "抗探测告警: 公网启用了明文 SOCKS5，易触发母机扫描告警，建议确认访问范围或关闭。"
+            risk=1
+        fi
+    fi
+    if [ "$risk" = 0 ]; then
+        ko_green "抗探测合规检查   通过（无公网明文协议或 TCP 自签伪装）"
+    fi
+
+    ko_yellow "提示: 本机监听与出口检查不替代客户端端到端连通测试。"
+    ko_green "===================================================="
     echo
 }
 
 ko_speed_format() {
     awk -v b="${1:-0}" '
         BEGIN {
-            printf "%.2f MiB/s (%.2f Mbps)",
-                b/1048576,b*8/1000000
+            if(b+0<=0) printf "0.00 MiB/s (0.00 Mbps)"
+            else printf "%.2f MiB/s (%.2f Mbps)", b/1048576, b*8/1000000
         }
     '
 }
 
 ko_speed() {
-    local result
+    local code via resolve_arg result
 
-    ko_green "=== 单线程轻量测速 ==="
+    ko_green "=== 服务器单线程轻量测速（防 64M OOM）==="
+    ko_yellow "全程零磁盘写入，预计消耗约 35MB 流量..."
 
-    ko_yellow "预计消耗约35MB流量。"
+    resolve_arg=""
+    code=$(curl -s --max-time 4 -o /dev/null -w '%{http_code}' \
+        'https://speed.cloudflare.com/__down?bytes=1000' 2>/dev/null || true)
 
-    if result=$(curl -fsS \
-        --max-time 5 \
-        -o /dev/null \
-        -w '%{time_starttransfer}' \
-        'https://speed.cloudflare.com/__down?bytes=1000' \
-        2>/dev/null); then
-
-        awk -v n="$result" '
-            BEGIN {
-                printf "Cloudflare首字节耗时 %.0f ms\n",n*1000
-            }
-        '
+    if [ "$code" != "200" ]; then
+        via=$(ko_cf_doh_probe || true)
+        if [ "$via" = "v4" ]; then
+            resolve_arg="dns.google:443:8.8.8.8"
+            ko_yellow "检测到系统 DNS 无法解析 Cloudflare，本次测速自动借道 Google IPv4 DoH。"
+        elif [ "$via" = "v6" ]; then
+            resolve_arg="dns.google:443:[2001:4860:4860::8888]"
+            ko_yellow "检测到系统 DNS 无法解析 Cloudflare，本次测速自动借道 Google IPv6 DoH。"
+        fi
     fi
 
-    if result=$(curl -fsS \
-        --max-time 20 \
-        -o /dev/null \
-        -w '%{speed_download}' \
-        'https://speed.cloudflare.com/__down?bytes=20000000' \
-        2>/dev/null); then
-
-        echo "Cloudflare下行 $(ko_speed_format "$result")"
-
+    if [ -n "$resolve_arg" ]; then
+        result=$(curl -fsS --max-time 5 \
+            --resolve "$resolve_arg" --doh-url "https://dns.google/dns-query" \
+            -o /dev/null -w '%{time_starttransfer}' \
+            'https://speed.cloudflare.com/__down?bytes=1000' 2>/dev/null || true)
     else
-        ko_yellow "Cloudflare下行测试失败。"
+        result=$(curl -fsS --max-time 5 -o /dev/null -w '%{time_starttransfer}' \
+            'https://speed.cloudflare.com/__down?bytes=1000' 2>/dev/null || true)
     fi
 
-    if result=$(
-        dd if=/dev/zero bs=65536 count=80 2>/dev/null |
-            curl -fsS \
-                --max-time 20 \
-                --http1.1 \
-                -T - \
-                -X POST \
-                -o /dev/null \
-                -w '%{speed_upload}' \
-                'https://speed.cloudflare.com/__up' \
-                2>/dev/null
-    ); then
-
-        echo "Cloudflare上行 $(ko_speed_format "$result")"
-
-    else
-        ko_yellow "Cloudflare上行测试失败。"
+    if [ -n "$result" ]; then
+        awk -v n="$result" 'BEGIN{printf "Cloudflare 首字节延迟  %.0f ms\n", n*1000}'
     fi
 
-    if result=$(curl -fsS \
-        --max-time 15 \
-        -o /dev/null \
-        -w '%{speed_download}' \
-        'https://cachefly.cachefly.net/10mb.test' \
-        2>/dev/null); then
-
-        echo "CacheFly下行 $(ko_speed_format "$result")"
-
+    if [ -n "$resolve_arg" ]; then
+        result=$(curl -fsS --max-time 20 \
+            --resolve "$resolve_arg" --doh-url "https://dns.google/dns-query" \
+            -o /dev/null -w '%{speed_download}' \
+            'https://speed.cloudflare.com/__down?bytes=20000000' 2>/dev/null || true)
     else
-        ko_yellow "CacheFly暂不可达。"
+        result=$(curl -fsS --max-time 20 -o /dev/null -w '%{speed_download}' \
+            'https://speed.cloudflare.com/__down?bytes=20000000' 2>/dev/null || true)
+    fi
+
+    if [ -n "$result" ]; then
+        echo "Cloudflare 单线程下行  $(ko_speed_format "$result")"
+    else
+        ko_yellow "Cloudflare 下行测试失败。"
+    fi
+
+    # 分块流式上传 5MB，避免 curl 缓存整块数据导致 64M 机器 OOM
+    if [ -n "$resolve_arg" ]; then
+        result=$(dd if=/dev/zero bs=65536 count=80 2>/dev/null |
+            curl -fsS --max-time 20 --http1.1 -H 'Transfer-Encoding: chunked' \
+                --resolve "$resolve_arg" --doh-url "https://dns.google/dns-query" \
+                -X POST --data-binary @- -o /dev/null -w '%{speed_upload}' \
+                'https://speed.cloudflare.com/__up' 2>/dev/null || true)
+    else
+        result=$(dd if=/dev/zero bs=65536 count=80 2>/dev/null |
+            curl -fsS --max-time 20 --http1.1 -H 'Transfer-Encoding: chunked' \
+                -X POST --data-binary @- -o /dev/null -w '%{speed_upload}' \
+                'https://speed.cloudflare.com/__up' 2>/dev/null || true)
+    fi
+
+    if [ -n "$result" ]; then
+        echo "Cloudflare 单线程上行  $(ko_speed_format "$result")"
+    else
+        ko_yellow "Cloudflare 上行测试失败。"
+    fi
+
+    if result=$(curl -fsS --max-time 15 -o /dev/null -w '%{speed_download}' \
+        'https://cachefly.cachefly.net/10mb.test' 2>/dev/null); then
+        echo "CacheFly   单线程下行  $(ko_speed_format "$result")"
+    else
+        ko_yellow "CacheFly 暂不可达。"
     fi
 }
 
 # ==============================================================
-# 安装
+# 安装流程
 # ==============================================================
 
 ko_install() {
     local choice
 
     [ "$INIT" != unknown ] ||
-        ko_die "没有检测到运行中的systemd或OpenRC环境。"
+        ko_die "未检测到运行中的 systemd 或 OpenRC 环境。"
 
     ko_profile
-
+    ko_lowmem_sysctl
     ko_prepare_swap
-
     ko_dependencies
-
     ko_stage
 
     if [ -s "$STATE" ]; then
-
-        echo "1. 更新核心并保留全部节点"
-        echo "2. 全新重装并重新生成节点"
+        echo "1. 仅更新核心并保留全部节点配置"
+        echo "2. 全新重装并重新生成节点（自动备份原配置）"
         echo "0. 返回"
-
         ko_ask "请选择 > "
-
         choice="$ANSWER"
 
         case "$choice" in
-
             1)
                 ko_core_download
-
                 FORCE_CORE=1
-
                 ko_commit
-
                 ko_show_nodes
-
                 return 0
                 ;;
-
             2)
                 ko_ask "确定重新生成所有节点？(y/n) > "
-
                 case "$ANSWER" in
                     y|Y) ko_backup ;;
                     *) return 0 ;;
                 esac
                 ;;
-
-            *)
-                return 0
-                ;;
+            *) return 0 ;;
         esac
     fi
 
     ko_core_download
-
     ko_new_state
-
     ko_network
-
     ko_select_protocols
 
     FORCE_CORE=1
-
-    if ko_has_protocol 2; then
-        FORCE_ARGO=1
-    fi
+    ko_has_protocol 2 && FORCE_ARGO=1
 
     ko_commit
-
     ko_bbr_on
 
     if ko_guard_enable; then
-        ko_green "自动巡检已开启。"
+        ko_green "自动守护与分钟巡检已开启。"
     else
-        ko_yellow "定时巡检开启失败，请检查cron或systemd。"
+        ko_yellow "定时巡检开启失败（第一层服务守护仍有效），稍后可在菜单 11 重试。"
     fi
 
-    ko_green "KO Lite安装完成，快捷命令 sb"
-
+    ko_green "KO Lite V$VERSION 安装完成，快捷命令: sb"
     ko_health
-
     ko_show_nodes
 }
 
@@ -4526,57 +3613,37 @@ ko_install() {
 # ==============================================================
 
 ko_protocol_menu() {
-    local n tag port choice input
+    local n tag port extra choice input
 
     ko_green "=== 当前协议状态 ==="
-
     for n in 1 2 3 4 5 6 7; do
-
         tag=$(ko_tag "$n")
-
         port=$(ko_get ".ports[\"$n\"] // empty")
-
+        extra=""
         if [ -n "$port" ]; then
-
-            printf '%s. %-20s 已启用  %s\n' \
-                "$n" "$tag" "$port"
+            [ "$n" = 5 ] && extra=" ($(ko_anytls_label "$S"))"
+            printf '%s. %-20s 已启用  %-6s%s\n' "$n" "$tag" "$port" "$extra"
         else
-
             printf '%s. %-20s 未启用\n' "$n" "$tag"
         fi
     done
 
     ko_line
-
     echo "1. 恢复或添加指定协议"
     echo "2. 删除指定协议"
     echo "3. 重新选择协议组合及端口"
     echo "0. 返回"
 
     ko_ask "请输入选择 > "
-
     choice="$ANSWER"
 
     case "$choice" in
-
         1|2)
-            ko_ask "协议编号，支持多个编号 > "
-
+            ko_ask "协议编号（支持多个，空格或逗号分隔） > "
             input=$(printf '%s' "$ANSWER" | tr ',' ' ')
-
-            case "$input" in
-                ''|*[!1-7\ ]*)
-                    ko_die "协议编号无效。"
-                    ;;
-            esac
-
+            case "$input" in ''|*[!1-7\ ]*) ko_die "协议编号无效。" ;; esac
             for n in $input; do
-
-                case "$n" in
-                    1|2|3|4|5|6|7) ;;
-                    *) ko_die "无效协议编号 $n" ;;
-                esac
-
+                case "$n" in 1|2|3|4|5|6|7) ;; *) ko_die "无效协议编号 $n" ;; esac
                 if [ "$choice" = 1 ]; then
                     ko_add_protocol "$n"
                 else
@@ -4584,222 +3651,141 @@ ko_protocol_menu() {
                 fi
             done
             ;;
-
         3)
             ko_network
-
             ko_update '.ports={} | .jump=null'
-
             ko_select_protocols
-
             FORCE_ARGO=1
             ;;
-
-        *)
-            return 0
-            ;;
+        *) return 0 ;;
     esac
 
     ko_commit
-
     ko_show_nodes
 }
 
 # ==============================================================
-# 修改节点配置
+# 修改节点配置菜单
 # ==============================================================
 
 ko_change_port() {
     local n
-
     echo "1.VLESS  2.HY2  3.TUIC  4.VMess"
-    echo "5.AnyTLS  6.SOCKS5  7.SS2022"
-
+    echo "5.AnyTLS 6.SOCKS5 7.SS2022"
     ko_ask "请选择协议 > "
 
     case "$ANSWER" in
-        1) n=1 ;;
-        2) n=3 ;;
-        3) n=4 ;;
-        4) n=2 ;;
-        5) n=5 ;;
-        6) n=6 ;;
-        7) n=7 ;;
+        1) n=1 ;; 2) n=3 ;; 3) n=4 ;; 4) n=2 ;;
+        5) n=5 ;; 6) n=6 ;; 7) n=7 ;;
         *) exit 0 ;;
     esac
 
-    ko_has_protocol "$n" ||
-        ko_die "该协议尚未启用。"
-
+    ko_has_protocol "$n" || ko_die "该协议尚未启用。"
     ko_choose_port "$n" "$(ko_random_port)"
-
-    if [ "$n" = 2 ]; then
-        FORCE_ARGO=1
-    fi
+    [ "$n" = 2 ] && FORCE_ARGO=1
 }
 
 ko_change_uuid() {
     local uuid
-
-    ko_ask "请输入标准UUID，回车随机生成 > "
-
+    ko_ask "请输入标准 UUID，回车随机生成 > "
     uuid="${ANSWER:-$(ko_uuid)}"
-
-    ko_valid_uuid "$uuid" ||
-        ko_die "UUID格式无效。"
-
+    ko_valid_uuid "$uuid" || ko_die "UUID 格式无效。"
     ko_secret_update "$uuid" '.uuid=$value'
 }
 
 ko_change_sni() {
     local host
-
     echo "1. www.joom.com"
     echo "2. www.stengg.com"
     echo "3. www.wedgehr.com"
     echo "4. www.cerebrium.ai"
     echo "5. www.nazhumi.com"
 
-    ko_ask "请输入新域名或序号，默认1 > "
-
+    ko_ask "请输入新域名或序号，默认 1 > "
     case "$ANSWER" in
         ""|1) host=www.joom.com ;;
-        2) host=www.stengg.com ;;
-        3) host=www.wedgehr.com ;;
-        4) host=www.cerebrium.ai ;;
-        5) host=www.nazhumi.com ;;
-        *) host="$ANSWER" ;;
+        2)    host=www.stengg.com ;;
+        3)    host=www.wedgehr.com ;;
+        4)    host=www.cerebrium.ai ;;
+        5)    host=www.nazhumi.com ;;
+        *)    host="$ANSWER" ;;
     esac
 
     ko_host "$host" || ko_die "域名格式无效。"
 
     ko_update --arg host "$host" '
         .sni=$host |
-
-        if .any.mode=="reality"
-        then .any.sni=$host
-        else .
-        end
+        if .any.mode=="reality" then .any.sni=$host else . end
     '
 }
 
 ko_change_cf() {
     local input host port
-
     echo "1. cf.090227.xyz"
     echo "2. cf.877774.xyz"
     echo "3. cdns.doon.eu.org"
     echo "4. time.is"
 
-    ko_ask "请输入序号、域名:端口或[IPv6]:端口 > "
-
+    ko_ask "请输入序号、域名:端口 或 [IPv6]:端口 > "
     input="$ANSWER"
     port=443
 
     case "$input" in
-
-        ""|1)
-            host=cf.090227.xyz
-            ;;
-
-        2)
-            host=cf.877774.xyz
-            ;;
-
-        3)
-            host=cdns.doon.eu.org
-            ;;
-
-        4)
-            host=time.is
-            ;;
-
+        ""|1) host=cf.090227.xyz ;;
+        2)    host=cf.877774.xyz ;;
+        3)    host=cdns.doon.eu.org ;;
+        4)    host=time.is ;;
         \[*\]:*)
-            host="${input%:*}"
-            host=$(ko_strip_ip "$host")
+            host=$(ko_strip_ip "${input%:*}")
             port="${input##*:}"
             ;;
-
         *:*:*)
             host=$(ko_strip_ip "$input")
             ;;
-
         *:*)
             host="${input%:*}"
             port="${input##*:}"
             ;;
-
         *)
             host="$input"
             ;;
     esac
 
-    ko_ip "$host" || ko_host "$host" ||
-        ko_die "地址格式无效。"
+    ko_ip "$host" || ko_host "$host" || ko_die "地址格式无效。"
+    ko_valid_port "$port" || ko_die "端口格式错误。"
 
-    ko_valid_port "$port" ||
-        ko_die "端口格式错误。"
-
-    ko_update \
-        --arg host "$host" \
-        --arg port "$port" '
-        .argo.cf=$host |
-        .argo.port=$port
+    ko_update --arg host "$host" --arg port "$port" '
+        .argo.cf=$host | .argo.port=$port
     '
 }
 
 ko_change_jump() {
     local low high
+    ko_has_protocol 3 || ko_die "请先启用 Hysteria2。"
 
-    ko_has_protocol 3 ||
-        ko_die "请先启用Hysteria2。"
-
-    ko_ask "起始端口，默认50000 > "
-
+    ko_ask "起始端口，默认 50000 > "
     low="${ANSWER:-50000}"
-
-    ko_valid_port "$low" ||
-        ko_die "起始端口错误。"
-
+    ko_valid_port "$low" || ko_die "起始端口错误。"
     low=$(awk -v n="$low" 'BEGIN{print n+0}')
 
     ko_ask "结束端口，默认 $((low+100)) > "
-
     high="${ANSWER:-$((low+100))}"
-
-    ko_valid_port "$high" ||
-        ko_die "结束端口错误。"
-
+    ko_valid_port "$high" || ko_die "结束端口错误。"
     high=$(awk -v n="$high" 'BEGIN{print n+0}')
 
-    [ "$low" -lt "$high" ] ||
-        ko_die "结束端口必须大于起始端口。"
+    [ "$low" -lt "$high" ] || ko_die "结束端口必须大于起始端口。"
 
-    if jq -e \
-        --argjson low "$low" \
-        --argjson high "$high" '
-
-        .ports |
-        to_entries |
-
-        any(.[];
-
+    if jq -e --argjson low "$low" --argjson high "$high" '
+        .ports | to_entries | any(.[];
             (.key=="4" or .key=="6" or .key=="7") and
             .value>=$low and .value<=$high
         )
-
     ' "$S" >/dev/null; then
-
-        ko_die "跳跃范围与现有UDP协议端口冲突。"
+        ko_die "跳跃范围与现有 UDP 协议端口冲突。"
     fi
 
-    ko_update \
-        --argjson low "$low" \
-        --argjson high "$high" '
-        .jump={
-            low:$low,
-            high:$high
-        }
+    ko_update --argjson low "$low" --argjson high "$high" '
+        .jump={low:$low, high:$high}
     '
 }
 
@@ -4807,264 +3793,161 @@ ko_config_menu() {
     local choice code
 
     ko_green "=== 修改节点参数配置 ==="
-
     echo "1. 修改已启用协议的监听端口"
-    echo "2. 修改全局UUID及密码"
-    echo "3. 修改Reality域名"
-    echo "4. 添加Hysteria2端口跳跃"
-    echo "5. 删除Hysteria2端口跳跃"
-    echo "6. 修改VMess Argo连接地址"
-    echo "7. 切换AnyTLS TLS模式"
-    echo "8. 刷新或手动纠正节点地区"
+    echo "2. 修改全局 UUID 及密码"
+    echo "3. 修改 Reality 伪装域名 (SNI)"
+    echo "4. 添加 Hysteria2 端口跳跃"
+    echo "5. 删除 Hysteria2 端口跳跃"
+    echo "6. 修改 VMess Argo 优选地址"
+    echo "7. 切换 AnyTLS TLS 伪装模式"
+    echo "8. 刷新或手动纠正节点地区名称"
     echo "0. 返回"
 
     ko_ask "请输入选择 > "
-
     choice="$ANSWER"
 
     case "$choice" in
-
         1) ko_change_port ;;
-
         2) ko_change_uuid ;;
-
         3) ko_change_sni ;;
-
         4) ko_change_jump ;;
-
         5) ko_update '.jump=null' ;;
-
         6) ko_change_cf ;;
-
         7)
-            ko_has_protocol 5 ||
-                ko_die "AnyTLS尚未启用。"
-
+            ko_has_protocol 5 || ko_die "AnyTLS 尚未启用。"
             ko_anytls
             ;;
-
         8)
-            echo "1. 自动重新识别地区"
-            echo "2. 手动指定地区代码"
-
-            ko_ask "请选择，默认1 > "
-
+            echo "1. 自动多源重新识别地区"
+            echo "2. 手动指定两位地区代码（如 JP / HK / SG）"
+            ko_ask "请选择，默认 1 > "
             if [ "$ANSWER" = 2 ]; then
-
-                ko_ask "请输入两位地区代码，例如JP > "
-
-                code=$(printf '%s' "$ANSWER" |
-                    tr 'a-z' 'A-Z')
-
-                printf '%s\n' "$code" |
-                    grep -Eq '^[A-Z]{2}$' ||
-                    ko_die "地区代码格式错误。"
-
+                ko_ask "请输入两位地区代码 > "
+                code=$(printf '%s' "$ANSWER" | tr 'a-z' 'A-Z')
+                printf '%s\n' "$code" | grep -Eq '^[A-Z]{2}$' || ko_die "地区代码格式错误。"
                 ko_update --arg cc "$code" '.region=$cc'
-
             else
                 ko_refresh_regions
             fi
             ;;
-
-        *)
-            return 0
-            ;;
+        *) return 0 ;;
     esac
 
     ko_commit
-
     ko_show_nodes
 }
 
 # ==============================================================
-# 服务交互管理
+# 服务与子功能交互菜单
 # ==============================================================
 
 ko_core_menu() {
-    echo "当前状态 $(ko_service_status sing-box)"
-
-    echo "1. 启动"
-    echo "2. 停止"
-    echo "3. 重启"
-    echo "0. 返回"
-
+    echo "当前状态: $(ko_service_status sing-box)"
+    echo "1. 启动  2. 停止  3. 重启  0. 返回"
     ko_ask "请选择 > "
 
     case "$ANSWER" in
-
-        1)
-            ko_update '.running=true'
-            FORCE_CORE=1
-            ;;
-
-        2)
-            ko_update '.running=false'
-            FORCE_CORE=1
-            ;;
-
-        3)
-            ko_update '.running=true'
-            FORCE_CORE=1
-            ;;
-
-        *)
-            return 0
-            ;;
+        1) ko_update '.running=true';  FORCE_CORE=1 ;;
+        2) ko_update '.running=false'; FORCE_CORE=1 ;;
+        3) ko_update '.running=true';  FORCE_CORE=1 ;;
+        *) return 0 ;;
     esac
 
     ko_commit
-
-    echo "当前状态 $(ko_service_status sing-box)"
+    echo "当前状态: $(ko_service_status sing-box)"
 }
 
 ko_argo_menu() {
     local choice domain token
 
-    echo "当前状态 $(ko_service_status argo)"
-
-    echo "1. 启动或重启Argo"
-    echo "2. 停止Argo"
+    echo "当前状态: $(ko_service_status argo)"
+    echo "1. 启动或重启 Argo"
+    echo "2. 停止 Argo"
     echo "3. 重新获取临时域名"
-    echo "4. 配置固定隧道"
+    echo "4. 配置固定隧道 (Domain + Token)"
     echo "0. 返回"
 
     ko_ask "请选择 > "
-
     choice="$ANSWER"
 
     case "$choice" in
-
         1)
-            ko_has_protocol 2 ||
-                ko_die "请先启用VMess-WS协议。"
-
+            ko_has_protocol 2 || ko_die "请先启用 VMess-WS 协议。"
             ko_update '.argo.running=true'
-
             FORCE_ARGO=1
             ;;
-
         2)
             ko_update '.argo.running=false'
-
             FORCE_ARGO=1
             ;;
-
         3)
-            ko_has_protocol 2 ||
-                ko_die "请先启用VMess-WS协议。"
-
-            ko_update '
-                .argo.running=true |
-                .argo.domain="" |
-                .argo.token=""
-            '
-
+            ko_has_protocol 2 || ko_die "请先启用 VMess-WS 协议。"
+            ko_update '.argo.running=true | .argo.domain="" | .argo.token=""'
             FORCE_ARGO=1
             ;;
-
         4)
             ko_ask "固定隧道域名 > "
-
             domain="$ANSWER"
-
-            ko_host "$domain" ||
-                ko_die "域名格式错误。"
-
-            ko_secret "请输入自己的Argo Token > "
-
+            ko_host "$domain" || ko_die "域名格式错误。"
+            ko_secret "请输入 Argo Token（不回显） > "
             token="$ANSWER"
-
-            [ -n "$token" ] ||
-                ko_die "Token不能为空。"
-
-            ko_update \
-                --arg domain "$domain" '
-                .argo.running=true |
-                .argo.domain=$domain
-            '
-
+            [ -n "$token" ] || ko_die "Token 不能为空。"
+            ko_update --arg domain "$domain" '.argo.running=true | .argo.domain=$domain'
             ko_secret_update "$token" '.argo.token=$value'
-
             FORCE_ARGO=1
             ;;
-
-        *)
-            return 0
-            ;;
+        *) return 0 ;;
     esac
 
     ko_commit
-
     ko_show_nodes
 }
 
 ko_guard_menu() {
-    if [ -f "$D/.guard" ]; then
-        ko_green "分钟巡检已开启。"
-    else
-        ko_yellow "分钟巡检未开启。"
-    fi
-
-    echo "1. 开启或刷新自动守护"
+    echo "当前守护状态: $(ko_guard_status)"
+    echo "1. 开启或刷新自动守护及低内存优化"
     echo "2. 关闭定时巡检"
-    echo "3. 查看守护日志"
+    echo "3. 查看守护日志（含第一层秒级拉起记录）"
     echo "4. 清空守护日志"
     echo "0. 返回"
 
     ko_ask "请选择 > "
-
     case "$ANSWER" in
-
         1)
+            ko_lowmem_sysctl
             ko_prepare_swap
-
             FORCE_CORE=1
             FORCE_ARGO=1
-
             ko_commit
-
-            ko_guard_enable ||
-                ko_die "无法启用分钟巡检。"
-
-            ko_green "自动守护已开启。"
+            ko_guard_enable || ko_die "无法启用分钟巡检，请查看上方具体报错信息。"
+            ko_green "自动守护与低内存优化已生效。"
             ;;
-
         2)
-            ko_guard_disable ||
-                ko_die "关闭巡检失败。"
-
+            ko_guard_disable || ko_die "关闭巡检失败。"
             ko_yellow "已关闭定时巡检。"
             ;;
-
         3)
             if [ -s "$WLOG" ]; then
                 tail -n 50 "$WLOG"
             else
-                ko_yellow "暂无守护日志。"
+                ko_yellow "暂无异常重启日志，服务运行平稳。"
             fi
             ;;
-
         4)
             : > "$WLOG"
             ko_green "守护日志已清空。"
             ;;
-
-        *)
-            return 0
-            ;;
+        *) return 0 ;;
     esac
 }
 
 ko_bbr_menu() {
-    echo "当前拥塞控制 $(ko_bbr_status)"
-
-    echo "1. 开启BBR"
-    echo "2. 关闭BBR并恢复原参数"
+    echo "当前拥塞控制: $(ko_bbr_status)"
+    echo "1. 开启 BBR (bbr + fq)"
+    echo "2. 关闭 BBR 并恢复原参数"
     echo "0. 返回"
 
     ko_ask "请选择 > "
-
     case "$ANSWER" in
         1) ko_bbr_on ;;
         2) ko_bbr_off ;;
@@ -5073,12 +3956,11 @@ ko_bbr_menu() {
 }
 
 ko_test_menu() {
-    echo "1. 节点运行及连通性自检"
-    echo "2. 单线程轻量测速"
+    echo "1. 节点运行、连通性与抗探测合规自检"
+    echo "2. 服务器单线程轻量测速（Auto-DoH 防 OOM）"
     echo "0. 返回"
 
     ko_ask "请选择 > "
-
     case "$ANSWER" in
         1) ko_health ;;
         2) ko_speed ;;
@@ -5093,10 +3975,8 @@ ko_test_menu() {
 ko_uninstall() {
     local name file link
 
-    ko_red "卸载将删除KO Lite的节点、证书和服务配置。"
-
+    ko_red "卸载将删除 KO Lite 的节点、证书、防火墙规则、定时巡检及服务配置。"
     ko_ask "确认彻底卸载？(y/n) > "
-
     case "$ANSWER" in
         y|Y) ;;
         *) return 0 ;;
@@ -5105,129 +3985,76 @@ ko_uninstall() {
     ko_guard_disable || true
 
     for name in argo sing-box; do
-
         if ko_registered "$name"; then
-
-            ko_service "$name" stop \
-                >/dev/null 2>&1 || true
-
-            ko_service "$name" disable \
-                >/dev/null 2>&1 || true
-
+            ko_service "$name" stop >/dev/null 2>&1 || true
+            ko_service "$name" disable >/dev/null 2>&1 || true
             if ko_running "$name"; then
                 ko_die "$name 仍在运行，停止删除程序文件。"
             fi
-
             file=$(ko_unit_path "$name")
-
             rm -f "$file"
         fi
     done
 
-    rm -f \
-        /etc/systemd/system/ko-lite-watch.service \
-        /etc/systemd/system/ko-lite-watch.timer
-
+    rm -f /etc/systemd/system/ko-lite-watch.service /etc/systemd/system/ko-lite-watch.timer
     ko_reload_units || true
 
     ko_sync_firewall "$W/none" || true
     ko_sync_jump "$W/none" || true
 
     ko_bbr_off || true
+    rm -f "$LOWMEM" 2>/dev/null || true
     ko_remove_swap || true
 
     for link in /usr/local/bin/sb /usr/bin/sb /bin/sb; do
-
-        if [ -L "$link" ] &&
-           [ "$(readlink "$link")" = "$SELF" ]; then
-
+        if [ -L "$link" ] && [ "$(readlink "$link")" = "$SELF" ]; then
             rm -f "$link"
         fi
     done
 
-    if [ -f "$D/.ko-v4" ]; then
-
+    if [ -f "$D/.ko-v5" ] || [ -f "$D/.ko-v4" ]; then
         rm -rf "$LIVE"
-
-        rm -f \
-            "$URLS" "$SUB" \
-            "$LOG" "$ALOG" "$WLOG" \
-            "$D/.guard" \
-            "$D/.ko-v4"
-
-        if [ ! -s "$D/ports.list" ]; then
-            rm -f "$D/ports.list"
-        fi
-
-        if [ ! -s "$D/jump.list" ]; then
-            rm -f "$D/jump.list"
-        fi
+        rm -f "$URLS" "$SUB" "$LOG" "$ALOG" "$WLOG" "$D/.guard" "$D/.ko-v5" "$D/.ko-v4"
+        [ ! -s "$D/ports.list" ] && rm -f "$D/ports.list"
+        [ ! -s "$D/jump.list" ] && rm -f "$D/jump.list"
     fi
 
-    rm -f \
-        "$BIN" \
-        "$ARGO" \
-        "$L/sb.previous" \
-        "$SELF"
-
-    ko_green "KO Lite V4已卸载。"
+    rm -f "$BIN" "$ARGO" "$L/sb.previous" "$SELF"
+    ko_green "KO Lite V$VERSION 已彻底卸载。"
 }
 
 # ==============================================================
-# 状态面板及操作分发
+# 状态面板、帮助与命令分发
 # ==============================================================
 
 ko_status() {
-    local dns mode guard strategy
+    local dns dns_srv mode strategy
 
     dns="未安装"
+    dns_srv=""
     mode="未配置"
     strategy=""
-    guard="未开启"
-
-    if [ -f "$D/.guard" ]; then
-        guard="已开启"
-    fi
 
     if [ -s "$STATE" ] && ko_have jq; then
-
-        dns=$(jq -r '
-            .dns.servers[0].type // "local"
-        ' "$STATE" 2>/dev/null || echo unknown)
-
-        mode=$(jq -r '
-            .mode // "unknown"
-        ' "$STATE" 2>/dev/null || echo unknown)
-
-        strategy=$(jq -r '
-            .dns.strategy // empty
-        ' "$STATE" 2>/dev/null || true)
+        dns=$(jq -r '.dns.servers[0].type // "local"' "$STATE" 2>/dev/null || echo unknown)
+        dns_srv=$(jq -r '.dns.servers[0].server // empty' "$STATE" 2>/dev/null || true)
+        mode=$(jq -r '.mode // "unknown"' "$STATE" 2>/dev/null || echo unknown)
+        strategy=$(jq -r '.dns.strategy // empty' "$STATE" 2>/dev/null || true)
+        [ -n "$dns_srv" ] && dns="$dns ($dns_srv)"
     fi
 
     ko_purple "=========================================================="
-    ko_purple "          KO Lite V$VERSION  64M低内存管理面板"
+    ko_purple "          KO Lite V$VERSION  低内存高稳管理面板"
     ko_purple "=========================================================="
-
     echo
-
-    printf ' 系统       %s\n' "$(ko_os)"
-    printf ' 架构       %s\n' "$(uname -m)"
-    printf ' 服务管理   %s\n' "$INIT"
-
-    printf ' 内存       %s MiB    Swap %s MiB\n' \
-        "$(ko_memory)" "$(ko_swap_total)"
-
-    printf ' sing-box   %s\n' "$(ko_service_status sing-box)"
-
-    printf ' Argo       %s\n' "$(ko_service_status argo)"
-
+    printf ' 系统       %s (%s / %s)\n' "$(ko_os)" "$(uname -m)" "$INIT"
+    printf ' 内存       %s MiB    Swap %s MiB\n' "$(ko_memory)" "$(ko_swap_total)"
+    printf ' sing-box   %s    Argo %s\n' "$(ko_service_status sing-box)" "$(ko_service_status argo)"
     printf ' BBR        %s\n' "$(ko_bbr_status)"
-    printf ' 自动巡检   %s\n' "$guard"
+    printf ' 自动守护   %s\n' "$(ko_guard_status)"
     printf ' DNS        %s %s\n' "$dns" "$strategy"
     printf ' 入站模式   %s\n' "$mode"
-
     echo
-
     ko_purple "=========================================================="
 }
 
@@ -5236,173 +4063,102 @@ ko_help() {
 
 KO Lite V$VERSION
 
-sb                     打开管理菜单
-sb -c                  输出节点Base64订阅
-sb -t                  节点运行自检
-sb -s                  服务器轻量测速
-sb -r                  重启服务
+sb                     打开交互式管理菜单
+sb -c                  输出节点 Base64 订阅
+sb -t                  节点运行、连通性与抗探测合规自检
+sb -s                  服务器单线程轻量测速（Auto-DoH）
+sb -r                  重启服务并刷新订阅
 sb -w                  执行一次定时巡检
 
-sb -bon                开启BBR
-sb -boff               恢复原BBR参数
+sb -bon                开启 BBR
+sb -boff               恢复原 BBR 参数
 
-sb --doh-on            开启Google DoH
-sb --doh-on 1.1.1.1    开启Cloudflare DoH
-sb --doh-off           恢复系统DNS
+sb --doh-on [IP]       开启加密 DoH（默认 8.8.8.8）
+sb --doh-off           恢复系统默认 DNS
 
-sb --apply-guard       刷新低内存参数和自动守护
-sb --core-update       更新到GitHub最新稳定核心
+sb --apply-guard       刷新低内存保护与双层自动守护
+sb --core-update       更新至 GitHub 最新稳定版核心（SHA256 校验）
 sb --status            查看运行状态
-sb --memory            查看内存使用情况
-sb --doctor            完整配置校验及健康检查
-sb --backup            备份节点配置
-sb --log               查看最近日志
+sb --memory            查看 cgroup 内存与进程实际 RSS
+sb --doctor            完整配置校验与健康自检
+sb --backup            备份节点配置到 /root
+sb --log               查看最近运行与守护日志
+sb --self-test         离线 JSON/订阅自检
 
-sb -u                  卸载
+sb -u                  彻底卸载
 sb -h                  显示帮助
 
-程序目录 $L
-配置目录 $LIVE
-订阅文件 $SUB
+环境变量（可选）:
+  KO_GH_PROXY=https://镜像域名   为 GitHub 下载加速（仍强制 SHA256 校验）
+  KO_SB_VERSION=1.14.9          指定安装的 sing-box 版本号
+  KO_SWAP=off                   禁用自动创建 Swap
+
+程序目录: $L
+配置目录: $LIVE
+订阅文件: $SUB
 
 EOF
 }
 
 ko_update_core() {
     local ver
-
-    ko_yellow "正在查询GitHub最新稳定版..."
-
+    ko_yellow "正在查询 GitHub 最新稳定版..."
     ko_download \
         https://api.github.com/repos/SagerNet/sing-box/releases/latest \
-        "$X/latest.json" ||
-        ko_die "获取最新版本失败。"
+        "$X/latest.json" || ko_die "获取最新版本失败。"
 
     ver=$(jq -r '.tag_name // empty' "$X/latest.json")
-
     [ -n "$ver" ] || ko_die "版本号获取失败。"
 
     KO_SB_VERSION="${ver#v}"
-
     ko_core_download
-
     FORCE_CORE=1
-
     ko_commit
-
-    ko_green "核心更新完成。"
+    ko_green "核心已更新至 v$KO_SB_VERSION。"
 }
 
 ko_action() {
     local action
-
     action="$1"
-
     shift
 
     ko_begin "$action"
-
     ko_profile
 
     case "$action" in
-
-        1)
-            ko_install
-            return 0
-            ;;
-
-        2|-u|--uninstall)
-            ko_uninstall
-            return 0
-            ;;
-
-        10)
-            ko_bbr_menu
-            return 0
-            ;;
-
-        -bon|--bbr-on)
-            ko_bbr_on
-            return 0
-            ;;
-
-        -boff|--bbr-off|-d|--disable-bbr)
-            ko_bbr_off
-            return 0
-            ;;
-
-        -w|--watchdog)
-            ko_watchdog
-            return 0
-            ;;
-
-        --memory)
-            ko_memory_details
-            return 0
-            ;;
-
-        --status)
-            ko_status
-            return 0
-            ;;
-
+        1) ko_install; return 0 ;;
+        2|-u|--uninstall) ko_uninstall; return 0 ;;
+        10) ko_bbr_menu; return 0 ;;
+        -bon|--bbr-on) ko_bbr_on; return 0 ;;
+        -boff|--bbr-off|-d|--disable-bbr) ko_bbr_off; return 0 ;;
+        -w|--watchdog) ko_watchdog; return 0 ;;
+        --memory) ko_memory_details; return 0 ;;
+        --status) ko_status; return 0 ;;
         --log)
-            if [ -f "$LOG" ]; then
-                tail -n 80 "$LOG"
-            fi
-
-            if [ -f "$ALOG" ]; then
-                tail -n 40 "$ALOG"
-            fi
-
-            if [ -f "$WLOG" ]; then
-                tail -n 50 "$WLOG"
-            fi
-
+            [ -f "$LOG" ] && { ko_cyan "=== sing-box 日志 ==="; tail -n 80 "$LOG"; }
+            [ -f "$ALOG" ] && { ko_cyan "=== Argo 日志 ==="; tail -n 40 "$ALOG"; }
+            [ -f "$WLOG" ] && { ko_cyan "=== 守护日志 ==="; tail -n 50 "$WLOG"; }
             return 0
             ;;
     esac
 
-    [ -x "$BIN" ] &&
-    [ -s "$STATE" ] ||
-        ko_die "sing-box尚未安装，请先选择菜单1。"
+    [ -x "$BIN" ] && [ -s "$STATE" ] ||
+        ko_die "sing-box 尚未安装，请先选择菜单 1 安装。"
 
-    ko_have jq || ko_die "系统缺少jq。"
+    ko_have jq || ko_die "系统缺少 jq。"
 
     case "$action" in
-
-        3|-c|--check)
-            ko_show_nodes
-            return 0
-            ;;
-
-        -t|--test)
-            ko_health
-            return 0
-            ;;
-
-        -s|--speed)
-            ko_speed
-            return 0
-            ;;
-
-        13)
-            ko_test_menu
-            return 0
-            ;;
-
+        3|-c|--check) ko_show_nodes; return 0 ;;
+        -t|--test)    ko_health; return 0 ;;
+        -s|--speed)   ko_speed; return 0 ;;
+        13)           ko_test_menu; return 0 ;;
         --doctor)
             "$BIN" version
-
-            "$BIN" check -c "$CONFIG" ||
-                ko_die "核心配置检查失败。"
-
-            ko_green "核心配置检查通过。"
-
+            "$BIN" check -c "$CONFIG" || ko_die "核心配置检查失败。"
+            ko_green "核心配置语法检查通过。"
             ko_health
             return 0
             ;;
-
         --backup)
             ko_backup
             return 0
@@ -5412,151 +4168,85 @@ ko_action() {
     ko_stage
 
     case "$action" in
-
-        4)
-            ko_protocol_menu
-            ;;
-
-        5)
-            ko_network
-            ko_commit
-            ko_show_nodes
-            ;;
-
-        6)
-            ko_config_menu
-            ;;
-
-        7)
-            ko_core_menu
-            ;;
-
-        8)
-            ko_argo_menu
-            ;;
-
-        9)
-            ko_warp_menu
-            ko_commit
-            ;;
-
-        11)
-            ko_guard_menu
-            ;;
-
-        12)
-            ko_dns_menu
-            ko_commit
-            ;;
-
+        4) ko_protocol_menu ;;
+        5) ko_network; ko_commit; ko_show_nodes ;;
+        6) ko_config_menu ;;
+        7) ko_core_menu ;;
+        8) ko_argo_menu ;;
+        9) ko_warp_menu; ko_commit ;;
+        11) ko_guard_menu ;;
+        12) ko_dns_menu; ko_commit ;;
         -r|--restart)
             ko_update '.running=true'
-
             FORCE_CORE=1
-
-            if ko_has_protocol 2 &&
-               [ "$(ko_get '.argo.running')" = true ]; then
-
+            if ko_has_protocol 2 && [ "$(ko_get '.argo.running')" = true ]; then
                 FORCE_ARGO=1
             fi
-
             ko_commit
             ko_show_nodes
             ;;
-
         --apply-guard)
+            ko_lowmem_sysctl
             ko_prepare_swap
-
             FORCE_CORE=1
             FORCE_ARGO=1
-
             ko_commit
-
-            ko_guard_enable ||
-                ko_die "巡检启动失败。"
-
-            ko_green "自动守护配置已刷新。"
+            ko_guard_enable || ko_die "巡检启动失败，请查看上方具体报错。"
+            ko_green "自动守护与低内存配置已刷新。"
             ;;
-
         --doh-on|--doh)
             ko_set_doh "${1:-8.8.8.8}" "${2:-}"
             ko_commit
             ;;
-
         --doh-off)
             ko_local_dns
             ko_commit
             ;;
-
         --core-update)
             ko_update_core
             ;;
-
         *)
-            ko_die "未知参数，请输入 sb -h"
+            ko_die "未知参数，请输入 sb -h 查看帮助。"
             ;;
     esac
 }
 
 ko_menu() {
     local choice
-
     while :; do
-
         ko_clear
-
         ko_status
 
-        ko_green " 1. 安装 / 重装 sing-box"
+        ko_green " 1. 安装 / 更新 / 重装 sing-box"
         ko_red   " 2. 彻底卸载 sing-box"
-
         ko_line
-
         ko_green " 3. 查看节点 Base64 编码"
         ko_green " 4. 协议节点管理（添加 / 恢复 / 删除）"
-        ko_green " 5. 重新设置入站IP与监听模式"
-        ko_green " 6. 修改节点配置"
-
+        ko_green " 5. 重新设置入站 IP 与监听模式"
+        ko_green " 6. 修改节点参数配置"
         ko_line
-
         ko_green " 7. sing-box 服务管理"
         ko_green " 8. Argo 隧道管理"
         ko_green " 9. WARP 分流管理"
         ko_green "10. BBR 加速管理"
-        ko_green "11. 自动重启守护及64M低内存保护"
-        ko_green "12. DNS 加密管理"
-        ko_green "13. 节点连通性自检及单线程测速"
-
+        ko_green "11. 双层自动守护与低内存保护"
+        ko_green "12. DNS 加密管理（DoH 防劫持）"
+        ko_green "13. 节点连通性合规自检与单线程测速"
         ko_line
-
-        ko_red " 0. 退出脚本"
-
+        ko_red   " 0. 退出脚本"
         ko_line
 
         ko_ask "请输入选择 (0-13) > "
-
         choice="$ANSWER"
-
         echo
 
         case "$choice" in
-
-            0)
-                exit 0
-                ;;
-
+            0) exit 0 ;;
             1|2|3|4|5|6|7|8|9|10|11|12|13)
-
                 "$SELF" --action "$choice" || true
-
-                if [ ! -f "$SELF" ]; then
-                    exit 0
-                fi
+                [ -f "$SELF" ] || exit 0
                 ;;
-
-            *)
-                ko_yellow "无效选项，请输入0-13。"
-                ;;
+            *) ko_yellow "无效选项，请输入 0-13。" ;;
         esac
 
         ko_pause
@@ -5564,117 +4254,65 @@ ko_menu() {
 }
 
 # ==============================================================
-# 离线JSON自检
+# 离线 JSON 与双栈订阅自检
 # ==============================================================
 
 ko_self_test() {
     local testroot count
-
-    ko_have jq ||
-        ko_die "离线自检需要系统已安装jq。"
+    ko_have jq || ko_die "离线自检需要系统已安装 jq。"
 
     testroot=$(mktemp -d)
-
     trap 'rm -rf "$testroot"' EXIT
 
     W="$testroot"
     D="$testroot"
     R="$testroot"
-
     N="$testroot/live"
-
     mkdir -p "$N"
 
     S="$N/state.json"
     K="$N/config.json"
-
     LIVE="$N"
     STATE="$S"
     CONFIG="$K"
-
     URLS="$testroot/url.txt"
     SUB="$testroot/sub.txt"
-
     LOG="$testroot/core.log"
     ALOG="$testroot/argo.log"
 
     ko_new_state
 
     ko_update '
-
-        .ports={
-            "1":20001,
-            "2":20002,
-            "3":20003,
-            "4":20004,
-            "5":20005,
-            "6":20006,
-            "7":20007
-        } |
-
+        .ports={"1":20001,"2":20002,"3":20003,"4":20004,"5":20005,"6":20006,"7":20007} |
         .listen="::" |
-
         .nodes=[
-            {
-                host:"192.0.2.1",
-                stack:"V4",
-                region:"JP"
-            },
-            {
-                host:"2001:db8::1",
-                stack:"V6",
-                region:"JP"
-            }
+            {host:"192.0.2.1", stack:"V4", region:"JP"},
+            {host:"2001:db8::1", stack:"V6", region:"JP"}
         ] |
-
-        .keys={
-            private:"test",
-            public:"test"
-        } |
-
-        .pem={
-            cert:"test",
-            key:"test",
-            pin:"00%3A00"
-        } |
-
+        .keys={private:"test", public:"test"} |
+        .pem={cert:"test", key:"test", pin:"00%3A00"} |
         .any.sid="12345678" |
-
-        .socks.user="test" |
-        .socks.pass="test" |
-
+        .socks.user="test" | .socks.pass="test" |
         .ss.key="AAAAAAAAAAAAAAAAAAAAAA==" |
-
-        .argo.token="test" |
-        .argo.domain="example.invalid"
+        .argo.token="test" | .argo.domain="example.invalid"
     '
 
     ko_set_doh 8.8.8.8
-
     ko_render_config
 
-    jq -e '
-        (.inbounds|length)==7 and
-        .dns.servers[0].type=="https"
-    ' "$CONFIG" >/dev/null ||
-        ko_die "协议配置生成检查失败。"
+    jq -e '(.inbounds|length)==7 and .dns.servers[0].type=="https"' "$CONFIG" >/dev/null ||
+        ko_die "七协议与 DoH 配置生成检查失败。"
 
-    ko_urls ||
-        ko_die "订阅生成检查失败。"
-
+    ko_urls || ko_die "订阅生成检查失败。"
     count=$(wc -l < "$URLS")
-
-    [ "$count" -eq 13 ] ||
-        ko_die "双栈订阅数量检查失败。"
+    [ "$count" -eq 13 ] || ko_die "双栈订阅数量检查失败 (期望 13，实际 $count)。"
 
     base64 -d < "$SUB" > "$W/decoded"
+    cmp "$URLS" "$W/decoded" || ko_die "Base64 往返校验失败。"
 
-    cmp "$URLS" "$W/decoded" ||
-        ko_die "Base64往返校验失败。"
-
-    ko_green "七协议JSON生成检查通过。"
-    ko_green "双栈13条订阅生成检查通过。"
-    ko_green "Base64往返校验通过。"
+    ko_green "七协议与 DoH JSON 配置生成检查通过。"
+    ko_green "双栈 13 条节点订阅生成检查通过。"
+    ko_green "Base64 往返一致性校验通过。"
 }
 
 # ==============================================================
@@ -5682,7 +4320,7 @@ ko_self_test() {
 # ==============================================================
 
 if [ "$(id -u)" != 0 ]; then
-    ko_die "请使用root用户运行。"
+    ko_die "请使用 root 用户运行。"
 fi
 
 if [ -L "$D" ] || [ -L "$L" ] || [ -L "$R" ]; then
@@ -5690,53 +4328,30 @@ if [ -L "$D" ] || [ -L "$L" ] || [ -L "$R" ]; then
 fi
 
 mkdir -p "$D" "$L" "$R"
-
 chmod 700 "$D" "$L" "$R"
 
 INIT=$(ko_init)
 
 case "${1:-}" in
-
-    --run-core)
-        ko_run_core
-        ;;
-
-    --run-argo)
-        ko_run_argo
-        ;;
-
-    --self-test)
-        ko_self_test
-        ;;
-
-    --action)
-        shift
-        ko_action "$@"
-        ;;
-
-    -h|--help)
-        ko_help
-        ;;
-
-    "")
-        ko_menu
-        ;;
-
-    *)
-        ko_action "$@"
-        ;;
+    --run-core)  ko_run_core ;;
+    --run-argo)  ko_run_argo ;;
+    --self-test) ko_self_test ;;
+    --action)    shift; ko_action "$@" ;;
+    -h|--help)   ko_help ;;
+    "")          ko_menu ;;
+    *)           ko_action "$@" ;;
 esac
 
-# KO_LITE_V4_MANAGER_END
+# KO_LITE_V5_MANAGER_END
 KO_MANAGER_EOF
 
-    if ! grep -qxF '# KO_LITE_V4_MANAGER_END' "$TEMP"; then
+    if ! grep -qxF '# KO_LITE_V5_MANAGER_END' "$TEMP"; then
         echo "管理器内容不完整，已停止安装。"
         exit 1
     fi
 
     if ! /bin/sh -n "$TEMP"; then
-        echo "管理器语法检查未通过。"
+        echo "管理器 POSIX sh 语法检查未通过。"
         exit 1
     fi
 
@@ -5748,21 +4363,22 @@ KO_MANAGER_EOF
     fi
 
     for link in /usr/local/bin/sb /usr/bin/sb; do
-
         if [ -L "$link" ]; then
-
-            case "$(readlink "$link")" in
-                "$LIB/sb.sh")
+            target=$(readlink "$link" 2>/dev/null || true)
+            case "$target" in
+                "$LIB/sb.sh") ;;
+                "/etc/sing-box/sb.sh")
+                    echo "检测到旧版脚本软链接 ($link -> $target)。"
+                    echo "请先执行旧版卸载命令 sb -u 清理后，再安装 KO Lite V5.0。"
+                    exit 1
                     ;;
                 *)
-                    echo "$link 已由其他程序使用。"
+                    echo "$link 已由其他程序占用 ($target)，拒绝覆盖。"
                     exit 1
                     ;;
             esac
-
         elif [ -e "$link" ]; then
-
-            echo "$link 已由其他程序使用。"
+            echo "$link 已存在且非软链接，拒绝覆盖。"
             exit 1
         fi
     done
@@ -5773,43 +4389,31 @@ KO_MANAGER_EOF
     fi
 
     if [ -f "$LIB/sb.sh" ]; then
-
         cp -p "$LIB/sb.sh" "$LIB/sb.previous"
         chmod 700 "$LIB/sb.previous"
     fi
 
     mv -f "$TEMP" "$LIB/sb.sh"
-
-    touch "$ROOT/.ko-v4"
+    touch "$ROOT/.ko-v5"
 
     ln -sf "$LIB/sb.sh" /usr/local/bin/sb
     ln -sf "$LIB/sb.sh" /usr/bin/sb
 
-    if [ ! -L /bin ] &&
-       [ ! -e /bin/sb ] &&
-       [ ! -L /bin/sb ]; then
-
+    if [ ! -L /bin ] && [ ! -e /bin/sb ] && [ ! -L /bin/sb ]; then
         ln -s "$LIB/sb.sh" /bin/sb 2>/dev/null || true
     fi
 
     trap - EXIT INT TERM
 
-    echo "KO Lite V4 管理器已准备完成。"
-    echo "快捷命令 sb"
+    echo "KO Lite V5.0 管理器已准备完成，快捷命令: sb"
 
     if [ "$#" -eq 0 ]; then
-
         if (: </dev/tty) 2>/dev/null; then
-
             exec /bin/sh "$LIB/sb.sh" </dev/tty
-
         else
-
             echo "请进入交互终端后输入 sb"
-
             exit 0
         fi
-
     else
         exec /bin/sh "$LIB/sb.sh" "$@"
     fi
@@ -5817,4 +4421,4 @@ KO_MANAGER_EOF
 
 ko_install_manager "$@"
 
-# KO_LITE_V4_COMPLETE
+# KO_LITE_V5_COMPLETE
