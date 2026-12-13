@@ -1,6 +1,6 @@
 #!/bin/sh
 # ==============================================================
-# KO Lite V5.2.0 (终极融合稳定版)
+# KO Lite V5.2.1 (终极融合稳定版)
 # Alpine Linux / Debian / Ubuntu | Native POSIX sh | OpenRC / systemd
 #
 # 架构融合特性：
@@ -44,7 +44,7 @@ ko_install_manager() {
             ;;
     esac
 
-    trap 'rm -f "$TEMP"' EXIT
+    trap 'if [ -n "${TEMP:-}" ]; then rm -f "$TEMP"; fi' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
@@ -59,7 +59,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export LC_ALL=C
 unset CDPATH 2>/dev/null || true
 
-VERSION="5.2.0"
+VERSION="5.2.1"
 DEFAULT_VERSION="1.14.9"
 
 L="/usr/local/lib/ko-sb"
@@ -128,6 +128,7 @@ NEW_INSTALL=0
 
 KEYBOARD_STATE=""
 LATEST_TAG_CACHED=""
+TESTROOT=""
 ANSWER=""
 
 RED=""
@@ -4876,22 +4877,31 @@ ko_uninstall() {
 # ==============================================================
 
 ko_self_test() {
-    local mode testroot count
+    local mode count base
     mode="${1:-offline}"
 
     for count in jq base64 cmp awk tr mktemp; do
         ko_have "$count" || ko_die "自检缺少命令 $count。"
     done
 
-    testroot=$(mktemp -d /tmp/ko-lite-test.XXXXXX)
-    chmod 700 "$testroot"
-    trap 'rm -rf "$testroot"' EXIT
+    base="/tmp"
+    if [ "$mode" = real ]; then
+        if [ "$(id -u)" = 0 ] && [ -d "$L" ] && [ -w "$L" ]; then
+            base="$L"
+        elif [ -w "$PWD" ]; then
+            base="$PWD"
+        fi
+    fi
 
-    W="$testroot/work"
-    X="$testroot/stage"
-    D="$testroot/etc"
-    R="$testroot/run"
-    N="$testroot/live"
+    TESTROOT=$(mktemp -d "$base/.ko-lite-test.XXXXXX")
+    chmod 700 "$TESTROOT"
+    trap 'if [ -n "${TESTROOT:-}" ]; then rm -rf "$TESTROOT"; fi' EXIT
+
+    W="$TESTROOT/work"
+    X="$TESTROOT/stage"
+    D="$TESTROOT/etc"
+    R="$TESTROOT/run"
+    N="$TESTROOT/live"
     mkdir -p "$W" "$X" "$D" "$R" "$N"
 
     S="$N/state.json"
@@ -4990,6 +5000,10 @@ ko_self_test() {
 
     ko_line
     ko_green "全部 $mode 模式自检通过（未改动任何正式服务）。"
+
+    trap - EXIT
+    rm -rf "$TESTROOT"
+    TESTROOT=""
 }
 
 # ==============================================================
@@ -5444,7 +5458,7 @@ KO_MANAGER_EOF
 
     trap - EXIT INT TERM
 
-    echo "KO Lite V5.2.0 管理器已准备完成，快捷命令: sb"
+    echo "KO Lite V5.2.1 管理器已准备完成，快捷命令: sb"
 
     if [ "$#" -eq 0 ]; then
         if (: </dev/tty) 2>/dev/null; then
